@@ -1,0 +1,58 @@
+{
+  "ok": true,
+  "static_snapshot": true,
+  "sources": {
+    "step_cad": { "file": "小车.STEP", "exists": true },
+    "elec_config_img": { "file": "配置.jpg", "exists": true },
+    "lidar_spec_pdf": { "file": "COIN-D6单线激光雷达规格书A1.pdf", "exists": true },
+    "eulerpi_manual": { "file": "EulerPi 2.0 硬件规格", "exists": true },
+    "arena_tracker": { "file": "arena_tracker.py (Huber-GN EKF)", "exists": true },
+    "web_stream_npu": { "file": "web_stream_npu.py (7 NPU models)", "exists": true },
+    "camera_json": { "file": "camera_mv_cu013.json", "exists": true },
+    "classes_json": { "file": "classes.json (14 classes)", "exists": true }
+  },
+  "classes_count": 14,
+  "camera": {
+    "camera_model": "MV-CU013-A0UC",
+    "manufacturer": "Hikrobot",
+    "width": 1280,
+    "height": 1024,
+    "aspect_ratio": "5:4",
+    "target_fps": 60.0,
+    "calib_valid_for_unit": false,
+    "calib_placeholder_fx": 1776.95
+  },
+  "eval_metrics": {
+    "v5_relu_512x640_onnx": {
+      "precision": 0.9177,
+      "recall": 0.9149,
+      "team_acc": 1.0,
+      "loc_rate": 0.997,
+      "onnx_median_ms": 59.5
+    },
+    "v5_real_onnx": {
+      "precision": 0.9179,
+      "recall": 0.9179,
+      "team_acc": 1.0,
+      "loc_rate": 1.0,
+      "onnx_median_ms": 74.2
+    },
+    "v4_baseline_onnx": {
+      "precision": 0.6006,
+      "recall": 0.5897,
+      "team_acc": 1.0,
+      "loc_rate": 0.9787,
+      "onnx_median_ms": 70.9
+    }
+  },
+  "hardware": {
+    "mcu": "STM32F407",
+    "imu": "BMI088",
+    "motor": "2× JGA25-370B (带霍尔编码器)",
+    "drive_type": "双轮差速 + 后万向牛眼轮 (ia-15)",
+    "lidar": "国科光芯 COIN-D6 (360° dToF, 905nm, 4000Hz, 0.9°)",
+    "compute": "海鸥派 Euler Pi 2.0 (SS928V100, 10.4 TOPS = 5.6T SVP + 4.8T NNN)",
+    "camera": "海康 MV-CU013-A0UC (1280×1024 5:4, USB3 Vision)",
+    "cad_dims_mm": { "length": 233.7, "width": 259.3, "height": 179.6 }
+  }
+}

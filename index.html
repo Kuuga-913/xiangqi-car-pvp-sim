@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>光电象棋智能车 PVP 实参仿真工作台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23111824'/%3E%3Ccircle cx='32' cy='32' r='22' fill='%231d2229' stroke='%23ef4444' stroke-width='3'/%3E%3Ctext x='32' y='40' font-size='26' text-anchor='middle' fill='%23ff5a52' font-family='serif' font-weight='700'%3E%E5%B8%A5%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-badge">SIM</span>
+        <h1>光电象棋智能车 · 双车实参 PVP 仿真工作台</h1>
+      </div>
+      <div class="source-pills" id="source-pills">
+        <span class="src-pill ok">✓ 小车.STEP</span>
+        <span class="src-pill ok">✓ 配置.jpg</span>
+        <span class="src-pill ok">✓ COIN-D6</span>
+        <span class="src-pill ok">✓ MV-CU013</span>
+        <span class="src-pill ok">✓ EulerPi 10.4T</span>
+      </div>
+      <div class="topbar-actions">
+        <button type="button" class="btn-ghost" id="btn-export">导出配置 JSON</button>
+        <button type="button" class="btn-ghost" id="btn-import">导入配置</button>
+        <input type="file" id="import-file" accept=".json" hidden />
+      </div>
+    </header>
+
+    <!-- 3-Column Workbench -->
+    <main class="workbench">
+      <!-- Left Sidebar: Car A Original Editable Parameters -->
+      <aside id="panel-car-a" class="car-panel team-a"></aside>
+
+      <!-- Center Stage: Scoreboard, Controls, Arena Canvas, Telemetry & Batch Test -->
+      <section class="center-stage">
+        <!-- Scoreboard -->
+        <div class="scoreboard">
+          <div class="sb-team sb-a">
+            <span class="sb-label">甲队 · 红字</span>
+            <strong class="sb-score" id="score-a">0</strong>
+            <span class="sb-meta" id="meta-a">0枚 · 无帥</span>
+          </div>
+          <div class="sb-center">
+            <div class="sb-clock" id="match-clock">02:00</div>
+            <span class="status-badge running" id="match-status-badge">对抗进行中</span>
+          </div>
+          <div class="sb-team sb-b">
+            <span class="sb-meta" id="meta-b">0枚 · 无將</span>
+            <strong class="sb-score" id="score-b">0</strong>
+            <span class="sb-label">乙队 · 白字</span>
+          </div>
+        </div>
+
+        <!-- Simulation Control Toolbar -->
+        <div class="toolbar">
+          <div class="tb-group">
+            <button type="button" class="btn-primary" id="btn-play">⏸ 暂停</button>
+            <button type="button" class="btn-sec" id="btn-restart">↻ 重开</button>
+          </div>
+          <div class="tb-group speed-pills">
+            <button type="button" class="pill" data-speed="0.5">0.5×</button>
+            <button type="button" class="pill active" data-speed="1">1×</button>
+            <button type="button" class="pill" data-speed="2">2×</button>
+            <button type="button" class="pill" data-speed="4">4×</button>
+            <button type="button" class="pill" data-speed="8">8×</button>
+          </div>
+          <div class="tb-group">
+            <select id="sel-opening" class="tb-select" title="开局投放方式">
+              <option value="symmetric" selected>180°镜像对称</option>
+              <option value="random">随机投放</option>
+            </select>
+            <select id="sel-duration" class="tb-select" title="常规赛时长">
+              <option value="60">60 秒</option>
+              <option value="120" selected>120 秒</option>
+              <option value="180">180 秒</option>
+            </select>
+          </div>
+          <div class="tb-group layer-pills">
+            <button type="button" class="pill active" data-layer="lidar" title="显示COIN-D6激光射线与立柱盲区">雷达</button>
+            <button type="button" class="pill active" data-layer="fov" title="显示MV-CU013地面3D视场梯形">FOV</button>
+            <button type="button" class="pill active" data-layer="ekf" title="显示EKF估计位姿虚影与误差连线">EKF</button>
+            <button type="button" class="pill active" data-layer="paths" title="显示AI规划推送路径">路径</button>
+            <button type="button" class="pill active" data-layer="trails" title="显示双车运动轨迹">轨迹</button>
+            <button type="button" class="pill" data-layer="memory" title="显示视觉记忆框 (橙色=分类误识)">记忆</button>
+          </div>
+        </div>
+
+        <!-- Main Responsive Arena Canvas -->
+        <div class="canvas-wrap">
+          <canvas id="arena-canvas"></canvas>
+          <div id="winner-banner" class="winner-banner hidden"></div>
+          <div class="canvas-hint">提示：可直接拖拽场内任意棋子测试推板与边界工况</div>
+        </div>
+
+        <!-- Bottom Telemetry + Event Log + Batch PVP Runner -->
+        <div class="bottom-dock">
+          <div class="dock-card dock-telemetry">
+            <div class="dock-title">实时双车遥测对照</div>
+            <table class="tele-table">
+              <thead>
+                <tr><th>指标</th><th class="ta">甲车</th><th class="tb">乙车</th></tr>
+              </thead>
+              <tbody id="telemetry-tbody"></tbody>
+            </table>
+          </div>
+          <div class="dock-card dock-batch">
+            <div class="dock-title">
+              <span>多局 PVP 胜率测试</span>
+              <span class="dock-btns">
+                <button type="button" class="btn-mini accent" id="btn-batch-10">跑 10 局</button>
+                <button type="button" class="btn-mini accent" id="btn-batch-20">跑 20 局</button>
+              </span>
+            </div>
+            <div id="batch-result" class="batch-result">
+              <div class="batch-placeholder">修改任一车参数后点击“跑 10 局 / 20 局”，快速对比真实升级收益（A/B Test）</div>
+            </div>
+          </div>
+          <div class="dock-card dock-log">
+            <div class="dock-title">赛场实时事件日志</div>
+            <div id="event-log" class="event-log"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Sidebar: Car B Original Editable Parameters -->
+      <aside id="panel-car-b" class="car-panel team-b"></aside>
+    </main>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
