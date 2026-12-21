@@ -19,8 +19,8 @@ import { CarParamPanel, applyModelPresetToConfig, resetCarConfigToOriginal } fro
 const GLOBAL_KEYS = new Set(["scoring_mode", "golden_goal_enabled", "piece_friction_mu"]);
 
 const state = {
-  cfgA: Object.assign(createCarConfig(), { ai_version: "v2_pro" }),
-  cfgB: Object.assign(createCarConfig(), { ai_version: "v1_legacy" }),
+  cfgA: Object.assign(createCarConfig(), { ai_version: "v3_apex" }),
+  cfgB: Object.assign(createCarConfig(), { ai_version: "v2_pro" }),
   running: true,
   speedMult: 1,
   openingMode: "symmetric",
@@ -87,7 +87,8 @@ function handleParamChange(team, key, val) {
     cfg.ai_version = val;
     if (team === "A") aiA = createAIController("A", val);
     else aiB = createAIController("B", val);
-    toast(`${team === "A" ? "甲车" : "乙车"}已切换算法：${val === "v2_pro" ? "V2 领航升级" : "V1 上一代"}`);
+    const vLbl = val === "v3_apex" ? "V3 极智领航" : val === "v2_pro" ? "V2 领航规划" : "V1 上一代";
+    toast(`${team === "A" ? "甲车" : "乙车"}已切换算法：${vLbl}`);
   } else {
     cfg[key] = val;
   }
@@ -211,8 +212,9 @@ function updateHudAndTelemetry() {
     const cB = world.carB;
     const modA = countModifiedParams(state.cfgA);
     const modB = countModifiedParams(state.cfgB);
-    const verA = state.cfgA.ai_version === "v1_legacy" ? "V1 上代" : "V2 领航";
-    const verB = state.cfgB.ai_version === "v1_legacy" ? "V1 上代" : "V2 领航";
+    const verLabel = (v) => (v === "v1_legacy" ? "V1 上代" : v === "v2_pro" ? "V2 领航" : "V3 极智");
+    const verA = verLabel(state.cfgA.ai_version);
+    const verB = verLabel(state.cfgB.ai_version);
     tb.innerHTML = `
       <tr><td>算法版本</td><td class="ta">${verA}</td><td class="tb">${verB}</td></tr>
       <tr><td>AI 状态</td><td class="ta">${STATE_SHORT[aiA.state] || aiA.state}</td><td class="tb">${STATE_SHORT[aiB.state] || aiB.state}</td></tr>
@@ -343,8 +345,9 @@ async function runBatchTournament(numMatches) {
   const errA = (sumErrA / numMatches).toFixed(1);
   const errB = (sumErrB / numMatches).toFixed(1);
 
-  const vA = state.cfgA.ai_version === "v1_legacy" ? "V1" : "V2";
-  const vB = state.cfgB.ai_version === "v1_legacy" ? "V1" : "V2";
+  const vTag = (v) => (v === "v1_legacy" ? "V1" : v === "v2_pro" ? "V2" : "V3");
+  const vA = vTag(state.cfgA.ai_version);
+  const vB = vTag(state.cfgB.ai_version);
   panel.innerHTML = `
     <div class="batch-summary">
       <div class="bs-title">${numMatches}局 (${vA} vs ${vB} · ${state.openingMode === "symmetric" ? "镜像" : "随机"} · ${state.matchDurationS}s)</div>

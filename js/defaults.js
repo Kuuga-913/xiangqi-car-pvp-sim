@@ -179,8 +179,9 @@ export const NPU_MODEL_OPTIONS = Object.values(NPU_MODELS).map((m) => ({
 }));
 
 export const AI_VERSIONS = [
-  { value: "v2_pro", label: "V2 领航规划 (新一代)" },
-  { value: "v1_legacy", label: "V1 基准算法 (上一代)" },
+  { value: "v3_apex", label: "V3 极智领航 (最新代)" },
+  { value: "v2_pro", label: "V2 领航规划 (上一代)" },
+  { value: "v1_legacy", label: "V1 基准算法 (初代)" },
 ];
 
 // Canonical fixed chassis geometry derived from 小车.STEP (drive-axle frame)

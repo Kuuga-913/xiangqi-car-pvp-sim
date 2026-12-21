@@ -55,8 +55,9 @@ export class CarParamPanel {
         <span class="mod-count" data-role="mod-count">硬件全原装</span>
       </div>
       <div class="algo-switch" data-role="algo-switch">
-        <button type="button" class="algo-btn" data-algo="v2_pro">V2 领航升级</button>
-        <button type="button" class="algo-btn" data-algo="v1_legacy">V1 上一代</button>
+        <button type="button" class="algo-btn" data-algo="v3_apex">V3 极智</button>
+        <button type="button" class="algo-btn" data-algo="v2_pro">V2 领航</button>
+        <button type="button" class="algo-btn" data-algo="v1_legacy">V1 上代</button>
       </div>
       <div class="panel-actions">
         <button type="button" class="btn-mini" data-action="reset-all" title="恢复所有参数为工作区原始实测值">恢复原值</button>
@@ -292,6 +293,7 @@ export class CarParamPanel {
     this.el.querySelectorAll(".algo-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.algo === this.cfg.ai_version);
       btn.classList.toggle("is-v2", btn.dataset.algo === "v2_pro");
+      btn.classList.toggle("is-v3", btn.dataset.algo === "v3_apex");
     });
 
     const totalMod = countModifiedParams(this.cfg);

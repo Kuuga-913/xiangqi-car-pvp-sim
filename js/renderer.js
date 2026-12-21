@@ -652,7 +652,12 @@ export class ArenaRenderer {
     const tagY = cp.y - Math.max(24, geom.outerHalfW * s + 10);
     ctx.save();
     ctx.fillStyle = "rgba(15, 23, 42, 0.86)";
-    const verTag = car.cfg.ai_version === "v1_legacy" ? "V1" : "V2";
+    const verTag =
+      car.cfg.ai_version === "v1_legacy"
+        ? "V1"
+        : car.cfg.ai_version === "v2_pro"
+        ? "V2"
+        : "V3";
     const label = `${car.team === "A" ? "甲" : "乙"}·${verTag} ${STATE_SHORT[aiState] || aiState}`;
     ctx.font = `600 10px "Microsoft YaHei", sans-serif`;
     const tw = ctx.measureText(label).width + 10;
@@ -684,6 +689,16 @@ export const STATE_SHORT = {
   WALL_PEEL: "贴墙剥离",
   GOAL_DEFEND: "守门护分",
   GOAL_RAID: "突袭清门",
+  // V3 ApexNav states
+  APEX_OPENING: "极速包抄",
+  BAYES_SWEEP: "贝叶斯搜",
+  COAXIAL_ALIGN: "同轴绕后",
+  SOFT_DOCK: "柔顺入板",
+  LOCKED_PUSH: "摩擦闭环",
+  GOAL_DEPOSIT: "轻刹入库",
+  SAFE_RETREAT: "无撞退离",
+  IRON_DEFEND: "铁幕守门",
+  SURGICAL_RAID: "对角清门",
   // Shared states
   PUSH_TO_GOAL: "闭环推门",
   RELEASE_RETREAT: "直线退离",
