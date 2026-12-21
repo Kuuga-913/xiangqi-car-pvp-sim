@@ -10,6 +10,7 @@ import { ARENA_DEFAULTS } from "./defaults.js";
 import { clamp, getCarGeometry, wrapAngle } from "./physics.js";
 import { ProNavAIController } from "./ai_v2.js";
 import { ApexNavAIController } from "./ai_v3.js";
+import { TitanNavAIController } from "./ai_v4.js";
 
 function isInsideGoalApprox(p, team, margin = 38.0) {
   const g = team === "A" ? ARENA_DEFAULTS.goalA : ARENA_DEFAULTS.goalB;
@@ -424,10 +425,11 @@ export class LegacyAIController {
   }
 }
 
-export { LegacyAIController as CarAIController, ProNavAIController, ApexNavAIController };
+export { LegacyAIController as CarAIController, ProNavAIController, ApexNavAIController, TitanNavAIController };
 
-export function createAIController(team, version = "v3_apex") {
+export function createAIController(team, version = "v4_titan") {
   if (version === "v1_legacy") return new LegacyAIController(team);
   if (version === "v2_pro") return new ProNavAIController(team);
-  return new ApexNavAIController(team);
+  if (version === "v3_apex") return new ApexNavAIController(team);
+  return new TitanNavAIController(team);
 }

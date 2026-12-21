@@ -19,8 +19,8 @@ import { CarParamPanel, applyModelPresetToConfig, resetCarConfigToOriginal } fro
 const GLOBAL_KEYS = new Set(["scoring_mode", "golden_goal_enabled", "piece_friction_mu"]);
 
 const state = {
-  cfgA: Object.assign(createCarConfig(), { ai_version: "v3_apex" }),
-  cfgB: Object.assign(createCarConfig(), { ai_version: "v2_pro" }),
+  cfgA: Object.assign(createCarConfig(), { ai_version: "v4_titan" }),
+  cfgB: Object.assign(createCarConfig(), { ai_version: "v3_apex" }),
   running: true,
   speedMult: 1,
   openingMode: "symmetric",
@@ -87,7 +87,8 @@ function handleParamChange(team, key, val) {
     cfg.ai_version = val;
     if (team === "A") aiA = createAIController("A", val);
     else aiB = createAIController("B", val);
-    const vLbl = val === "v3_apex" ? "V3 极智领航" : val === "v2_pro" ? "V2 领航规划" : "V1 上一代";
+    const vLbl =
+      val === "v4_titan" ? "V4 泰坦" : val === "v3_apex" ? "V3 极智领航" : val === "v2_pro" ? "V2 领航规划" : "V1 上一代";
     toast(`${team === "A" ? "甲车" : "乙车"}已切换算法：${vLbl}`);
   } else {
     cfg[key] = val;
@@ -212,7 +213,8 @@ function updateHudAndTelemetry() {
     const cB = world.carB;
     const modA = countModifiedParams(state.cfgA);
     const modB = countModifiedParams(state.cfgB);
-    const verLabel = (v) => (v === "v1_legacy" ? "V1 上代" : v === "v2_pro" ? "V2 领航" : "V3 极智");
+    const verLabel = (v) =>
+      v === "v1_legacy" ? "V1 上代" : v === "v2_pro" ? "V2 领航" : v === "v3_apex" ? "V3 极智" : "V4 泰坦";
     const verA = verLabel(state.cfgA.ai_version);
     const verB = verLabel(state.cfgB.ai_version);
     tb.innerHTML = `
@@ -345,7 +347,7 @@ async function runBatchTournament(numMatches) {
   const errA = (sumErrA / numMatches).toFixed(1);
   const errB = (sumErrB / numMatches).toFixed(1);
 
-  const vTag = (v) => (v === "v1_legacy" ? "V1" : v === "v2_pro" ? "V2" : "V3");
+  const vTag = (v) => (v === "v1_legacy" ? "V1" : v === "v2_pro" ? "V2" : v === "v3_apex" ? "V3" : "V4");
   const vA = vTag(state.cfgA.ai_version);
   const vB = vTag(state.cfgB.ai_version);
   panel.innerHTML = `

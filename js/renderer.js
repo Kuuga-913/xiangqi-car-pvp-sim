@@ -598,26 +598,56 @@ export class ArenaRenderer {
     ctx.closePath();
     ctx.fill();
 
-    // Live-morphing 3-segment flared pusher (推板^小车)
-    ctx.strokeStyle = pal.light;
-    ctx.lineWidth = CAD_FIXED.pusherThicknessMm + 2.5;
-    ctx.lineCap = "round";
+    // Pusher (推板^小车) — STEP 实测: 180mm 平直背板 + 两端 90° 圆弧抱合翼
+    const halfT = CAD_FIXED.pusherThicknessMm;
+    ctx.lineCap = "butt";
     ctx.lineJoin = "round";
-    ctx.beginPath();
-    if (geom.depth > 0.5) {
-      ctx.moveTo(geom.tipX, -geom.outerHalfW);
-      ctx.lineTo(geom.backX, -geom.halfBackW);
-      ctx.lineTo(geom.backX, geom.halfBackW);
-      ctx.lineTo(geom.tipX, geom.outerHalfW);
+    if (geom.isArc) {
+      const R = geom.arcR;
+      const cx = geom.backX + R;
+      const midR = R + halfT * 0.5;
+      // Wing arcs (mid-surface, thickness = 5mm)
+      for (const sgn of [1, -1]) {
+        const cy = sgn * geom.halfBackW;
+        ctx.beginPath();
+        if (sgn > 0) {
+          ctx.arc(cx, cy, midR, Math.PI, Math.PI * 0.5, true);
+        } else {
+          ctx.arc(cx, cy, midR, Math.PI, Math.PI * 1.5, false);
+        }
+        ctx.strokeStyle = pal.light;
+        ctx.lineWidth = halfT + 2.5;
+        ctx.stroke();
+        ctx.strokeStyle = pal.main;
+        ctx.lineWidth = halfT * 0.65;
+        ctx.stroke();
+      }
+      // Flat backplate (10mm thick, front face at backX)
+      const plateT = CAD_FIXED.pusherPlateThickMm;
+      ctx.fillStyle = pal.light;
+      ctx.fillRect(geom.backX - plateT, -geom.halfBackW, plateT, geom.halfBackW * 2);
+      ctx.fillStyle = pal.main;
+      ctx.fillRect(geom.backX - plateT * 0.75, -geom.halfBackW, plateT * 0.5, geom.halfBackW * 2);
     } else {
-      ctx.moveTo(geom.backX, -geom.halfBackW);
-      ctx.lineTo(geom.backX, geom.halfBackW);
-    }
-    ctx.stroke();
+      ctx.strokeStyle = pal.light;
+      ctx.lineWidth = CAD_FIXED.pusherThicknessMm + 2.5;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      if (geom.depth > 0.5) {
+        ctx.moveTo(geom.tipX, -geom.outerHalfW);
+        ctx.lineTo(geom.backX, -geom.halfBackW);
+        ctx.lineTo(geom.backX, geom.halfBackW);
+        ctx.lineTo(geom.tipX, geom.outerHalfW);
+      } else {
+        ctx.moveTo(geom.backX, -geom.halfBackW);
+        ctx.lineTo(geom.backX, geom.halfBackW);
+      }
+      ctx.stroke();
 
-    ctx.strokeStyle = pal.main;
-    ctx.lineWidth = CAD_FIXED.pusherThicknessMm * 0.65;
-    ctx.stroke();
+      ctx.strokeStyle = pal.main;
+      ctx.lineWidth = CAD_FIXED.pusherThicknessMm * 0.65;
+      ctx.stroke();
+    }
 
     // COIN-D6 360° LiDAR turret at (lidar_offset_x_mm, lidar_offset_y_mm)
     const lx = car.cfg.lidar_offset_x_mm;
@@ -657,7 +687,9 @@ export class ArenaRenderer {
         ? "V1"
         : car.cfg.ai_version === "v2_pro"
         ? "V2"
-        : "V3";
+        : car.cfg.ai_version === "v3_apex"
+        ? "V3"
+        : "V4";
     const label = `${car.team === "A" ? "甲" : "乙"}·${verTag} ${STATE_SHORT[aiState] || aiState}`;
     ctx.font = `600 10px "Microsoft YaHei", sans-serif`;
     const tw = ctx.measureText(label).width + 10;

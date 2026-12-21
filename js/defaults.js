@@ -179,8 +179,9 @@ export const NPU_MODEL_OPTIONS = Object.values(NPU_MODELS).map((m) => ({
 }));
 
 export const AI_VERSIONS = [
-  { value: "v3_apex", label: "V3 极智领航 (最新代)" },
-  { value: "v2_pro", label: "V2 领航规划 (上一代)" },
+  { value: "v4_titan", label: "V4 泰坦 (最新代)" },
+  { value: "v3_apex", label: "V3 极智领航 (上一代)" },
+  { value: "v2_pro", label: "V2 领航规划" },
   { value: "v1_legacy", label: "V1 基准算法 (初代)" },
 ];
 
@@ -189,8 +190,9 @@ export const CAD_FIXED = {
   bodyRearMm: 150.8,      // chassis back x = -150.8
   bodyFrontMm: 43.2,      // chassis front / pusher mount x = +43.2
   bodyHalfWidthMm: 90.0,  // chassis y in [-90, +90]
-  pusherBackXmm: 48.2,    // pusher backplate outer face x = 48.2 (5mm thick)
-  pusherThicknessMm: 5.0,
+  pusherBackXmm: 48.2,    // pusher backplate FRONT (pushing) face x = 48.24 (STEP 实测)
+  pusherThicknessMm: 5.0, // 翼板厚度 5.0mm (R39.626 - R34.626)
+  pusherPlateThickMm: 9.95, // 背板厚度 (STEP z 1046.88 → 1056.83)
   casterXmm: -115.8,      // ia-15_prt.stp rear caster center
   wheelWidthMm: 26.0,     // 智能车轮_直径65mm width
   lidarPlaneZmm: 118.4,   // 91.5 base + 26.9 optical window
@@ -216,9 +218,14 @@ export const PARAM_SCHEMA = [
       { key: "wheel_dia_mm", label: "驱动轮直径", unit: "mm", type: "number", min: 45, max: 90, step: 0.5, orig: 65.0, source: "小车.STEP 智能车轮_直径65mm", desc: "标称65mm（CAD包络66.3mm），影响线速度与最大推力" },
       { key: "track_width_mm", label: "左右轮距", unit: "mm", type: "number", min: 140, max: 280, step: 1, orig: 210.4, source: "小车.STEP 轮中心距", desc: "y = ±105.2 mm，影响差速原地转向角速度" },
       { key: "tire_mu", label: "轮胎摩擦系数 μ", unit: "", type: "number", min: 0.30, max: 1.20, step: 0.05, orig: 0.65, source: "室内橡胶轮经验值", desc: "影响推动多枚棋子时的最大牵引力与顶牛对抗" },
-      { key: "pusher_back_w_mm", label: "推板背宽", unit: "mm", type: "number", min: 100, max: 260, step: 2, orig: 180.0, source: "小车.STEP 推板^小车", desc: "平直推板背板宽度 y∈[-90, +90]" },
-      { key: "pusher_depth_mm", label: "推板翼深", unit: "mm", type: "number", min: 0, max: 110, step: 0.5, orig: 34.7, source: "小车.STEP (82.9 - 48.2)", desc: "原装仅34.7mm(约1枚棋子半径)，偏浅，急转易漏子" },
-      { key: "pusher_wing_angle_deg", label: "翼板外展角", unit: "°", type: "number", min: -25, max: 65, step: 1, orig: 45.0, source: "小车.STEP 实测45.0°", desc: "正值为喇叭口外扩，0°为直角U槽，负值为内收抱合" },
+      { key: "pusher_back_w_mm", label: "推板背宽", unit: "mm", type: "number", min: 100, max: 260, step: 2, orig: 180.0, source: "小车.STEP 推板^小车", desc: "平直推板背板宽度 y∈[-90, +90]（STEP 实测 180.0mm）" },
+      { key: "pusher_depth_mm", label: "推板翼深", unit: "mm", type: "number", min: 0, max: 110, step: 0.5, orig: 34.7, source: "小车.STEP (82.83 - 48.24)", desc: "翼板前伸深度（STEP 实测 34.63mm ≈ 棋子半径 33.5mm）" },
+      { key: "pusher_wing_angle_deg", label: "翼板外展角", unit: "°", type: "number", min: -25, max: 65, step: 1, orig: 45.0, source: "旧直线翼模型参数", desc: "仅在「直线喇叭口」形状下生效；CAD 圆弧抱合翼为 0°→90° 连续变化" },
+      { key: "pusher_shape", label: "推板形状模型", unit: "", type: "select", orig: "arc_cad", options: [
+        { value: "arc_cad", label: "圆弧抱合翼 (STEP实测 · 默认)" },
+        { value: "flare_legacy", label: "直线喇叭口 (旧仿真模型)" },
+      ], source: "小车.STEP 圆柱面 R34.626/R39.626", desc: "STEP 实测：背板 180mm 平直 + 两端 90° 圆弧翼（内径 34.63mm ≈ 棋子半径），总宽 259.3mm" },
+      { key: "pusher_arc_radius_mm", label: "圆弧翼内半径", unit: "mm", type: "number", min: 20, max: 90, step: 0.1, orig: 34.6, source: "小车.STEP CYLINDRICAL_SURFACE R34.626", desc: "圆弧翼内表面半径（实测 34.626mm，与 67mm 棋子半径 33.5mm 匹配形成抱合兜）" },
     ],
   },
   {
@@ -351,7 +358,11 @@ export function computeDerivedSpecs(cfg) {
 
   const angleRad = (cfg.pusher_wing_angle_deg * Math.PI) / 180.0;
   const tanA = Math.tan(angleRad);
-  const innerMouthMm = cfg.pusher_back_w_mm + 2.0 * cfg.pusher_depth_mm * tanA;
+  const isArc = (cfg.pusher_shape || "arc_cad") !== "flare_legacy";
+  const arcR = cfg.pusher_arc_radius_mm ?? 34.6;
+  const innerMouthMm = isArc
+    ? cfg.pusher_back_w_mm + 2.0 * (arcR + CAD_FIXED.pusherThicknessMm)
+    : cfg.pusher_back_w_mm + 2.0 * cfg.pusher_depth_mm * tanA;
   const outerSpanMm = innerMouthMm + 10.0;
 
   // 3D Camera ground trapezoid along car forward axis (+x)

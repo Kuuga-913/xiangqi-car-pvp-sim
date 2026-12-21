@@ -55,6 +55,7 @@ export class CarParamPanel {
         <span class="mod-count" data-role="mod-count">硬件全原装</span>
       </div>
       <div class="algo-switch" data-role="algo-switch">
+        <button type="button" class="algo-btn" data-algo="v4_titan">V4 泰坦</button>
         <button type="button" class="algo-btn" data-algo="v3_apex">V3 极智</button>
         <button type="button" class="algo-btn" data-algo="v2_pro">V2 领航</button>
         <button type="button" class="algo-btn" data-algo="v1_legacy">V1 上代</button>
@@ -294,6 +295,7 @@ export class CarParamPanel {
       btn.classList.toggle("active", btn.dataset.algo === this.cfg.ai_version);
       btn.classList.toggle("is-v2", btn.dataset.algo === "v2_pro");
       btn.classList.toggle("is-v3", btn.dataset.algo === "v3_apex");
+      btn.classList.toggle("is-v4", btn.dataset.algo === "v4_titan");
     });
 
     const totalMod = countModifiedParams(this.cfg);

@@ -38,27 +38,65 @@ export function randn(rng) {
 
 /**
  * Compute exact pusher & chassis geometry in car local frame (+x forward, +y left).
+ *
+ * Two shape models are supported:
+ *  - "arc_cad" (default, STEP 实测): 180mm flat backplate + two 90° quarter-circle
+ *    wings whose inner radius (34.63mm) matches the 67mm chess piece radius, so the
+ *    plate forms a real cradle/pocket. Total span 259.3mm, wing depth 34.63mm.
+ *  - "flare_legacy": the old 3-segment straight flared funnel (kept for A/B ablation).
  */
 export function getCarGeometry(cfg) {
-  const backX = CAD_FIXED.pusherBackXmm;
+  const backX = CAD_FIXED.pusherBackXmm; // FRONT (pushing) face of the backplate
   const halfBackW = Math.max(40.0, cfg.pusher_back_w_mm * 0.5);
-  const depth = Math.max(0.0, cfg.pusher_depth_mm);
-  const angRad = (cfg.pusher_wing_angle_deg * Math.PI) / 180.0;
-  const rawOuterHalfW = halfBackW + depth * Math.tan(angRad);
-  const outerHalfW = Math.max(36.0, rawOuterHalfW);
-  const tipX = backX + depth;
+  const isArc = (cfg.pusher_shape || "arc_cad") !== "flare_legacy";
+  const halfThick = CAD_FIXED.pusherThicknessMm * 0.5;
+  const segments = [];
+  let depth;
+  let outerHalfW;
+  let tipX;
+  let arcR = 0.0;
+  let wingSweepDeg = 0.0;
 
-  const segments = [
-    // Backplate inner pushing face
-    { x1: backX, y1: -halfBackW, x2: backX, y2: halfBackW, kind: "back" },
-  ];
-  if (depth > 0.5) {
-    segments.push(
-      // Left wing (+y)
-      { x1: backX, y1: halfBackW, x2: tipX, y2: outerHalfW, kind: "wingL" },
-      // Right wing (-y)
-      { x1: backX, y1: -halfBackW, x2: tipX, y2: -outerHalfW, kind: "wingR" }
-    );
+  if (isArc) {
+    arcR = Math.max(8.0, cfg.pusher_arc_radius_mm ?? 34.6);
+    depth = arcR;
+    outerHalfW = halfBackW + arcR + CAD_FIXED.pusherThicknessMm;
+    tipX = backX + arcR;
+    wingSweepDeg = 90.0;
+    // Mid-surface polyline: backplate centre line + two quarter-circle wings
+    const midR = arcR + halfThick;
+    const cx = backX + arcR;
+    const N = 7;
+    segments.push({ x1: backX - halfThick, y1: -halfBackW, x2: backX - halfThick, y2: halfBackW, kind: "back" });
+    for (const sgn of [1, -1]) {
+      const cy = sgn * halfBackW;
+      // sweep from the plate face (angle = 180°) to the wing tip (angle = 90°)
+      for (let i = 0; i < N; i++) {
+        const a0 = Math.PI - (i / N) * (Math.PI * 0.5);
+        const a1 = Math.PI - ((i + 1) / N) * (Math.PI * 0.5);
+        segments.push({
+          x1: cx + midR * Math.cos(a0),
+          y1: cy + sgn * midR * Math.sin(a0),
+          x2: cx + midR * Math.cos(a1),
+          y2: cy + sgn * midR * Math.sin(a1),
+          kind: sgn > 0 ? "wingL" : "wingR",
+        });
+      }
+    }
+  } else {
+    const d = Math.max(0.0, cfg.pusher_depth_mm);
+    const angRad = (cfg.pusher_wing_angle_deg * Math.PI) / 180.0;
+    const rawOuterHalfW = halfBackW + d * Math.tan(angRad);
+    outerHalfW = Math.max(36.0, rawOuterHalfW);
+    depth = d;
+    tipX = backX + d;
+    segments.push({ x1: backX - halfThick, y1: -halfBackW, x2: backX - halfThick, y2: halfBackW, kind: "back" });
+    if (d > 0.5) {
+      segments.push(
+        { x1: backX - halfThick, y1: halfBackW, x2: tipX, y2: outerHalfW, kind: "wingL" },
+        { x1: backX - halfThick, y1: -halfBackW, x2: tipX, y2: -outerHalfW, kind: "wingR" }
+      );
+    }
   }
 
   const trackHalf = cfg.track_width_mm * 0.5;
@@ -81,9 +119,18 @@ export function getCarGeometry(cfg) {
     { x: tipX, y: outerHalfW },
   ];
 
-  // Car-car two-circle approximation for smooth sliding & momentum transfer
-  const frontR = clamp(Math.max(92, outerHalfW * 0.84), 90, 145);
-  const rearR = clamp(Math.max(92, wheelOuterHalf * 0.86), 90, 130);
+  // Car-car collision proxies: two body discs (exact 194x180 chassis envelope)
+  // + two pusher wing-tip discs (the flared/arc wings are NOT covered by body discs).
+  const bodyR = CAD_FIXED.bodyHalfWidthMm;
+  const wingR = Math.max(16.0, Math.min(30.0, (outerHalfW - halfBackW) * 0.55));
+  const wingOx = Math.max(backX + 4.0, tipX - wingR);
+  const wingOy = Math.max(0.0, outerHalfW - wingR);
+  const collisionCircles = [
+    { ox: -CAD_FIXED.bodyRearMm + bodyR, oy: 0, r: bodyR },
+    { ox: CAD_FIXED.bodyFrontMm - bodyR, oy: 0, r: bodyR },
+    { ox: wingOx, oy: wingOy, r: wingR },
+    { ox: wingOx, oy: -wingOy, r: wingR },
+  ];
 
   return {
     backX,
@@ -91,9 +138,12 @@ export function getCarGeometry(cfg) {
     depth,
     outerHalfW,
     tipX,
+    isArc,
+    arcR,
+    wingSweepDeg,
     wheelOuterHalf,
     wheelRadius,
-    pusherHalfThick: CAD_FIXED.pusherThicknessMm * 0.5,
+    pusherHalfThick: halfThick,
     segments,
     wallPts,
     bodyBox: {
@@ -108,10 +158,7 @@ export function getCarGeometry(cfg) {
       yMin: -wheelOuterHalf,
       yMax: wheelOuterHalf,
     },
-    collisionCircles: [
-      { ox: -72, oy: 0, r: rearR },
-      { ox: Math.min(48, tipX - 52), oy: 0, r: frontR },
-    ],
+    collisionCircles,
     approxBoundRadius: Math.hypot(Math.max(CAD_FIXED.bodyRearMm, tipX), Math.max(wheelOuterHalf, outerHalfW)),
   };
 }

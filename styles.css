@@ -218,6 +218,11 @@ html, body {
   border-color: rgba(16, 185, 129, 0.85);
   color: #fef3c7;
 }
+.algo-btn.active.is-v4 {
+  background: linear-gradient(135deg, rgba(139, 92, 246, 0.40), rgba(236, 72, 153, 0.26));
+  border-color: rgba(167, 139, 250, 0.90);
+  color: #f5f3ff;
+}
 
 .panel-actions {
   display: grid;
