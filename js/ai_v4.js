@@ -87,6 +87,7 @@ export class TitanNavAIController {
     recapture: 2.4,
     recaptureLate: 3.2,
     seatH: 0.58,
+    seatLy: 45.0,           // lateral tolerance for declaring the piece seated in the mouth
     seatLx: 75.0,
     raidCooldown: 24.0,
     leadDenialT: 15.5,
@@ -127,6 +128,11 @@ export class TitanNavAIController {
     seatLx0: 25.0,          // how far ahead of the seated position counts as unseated
     seatLxSpan: 60.0,
     seatMin: 0.42,          // floor of the seat-keeping factor
+    recaptureOn: 1.0,       // 1 = swing back onto a piece that drifted just outside the mouth
+    wipeDefer: 1.0,         // 1 = do not start an endgame sweep while a delivery is in flight
+    wipeDeferDist: 9999.0,   // only defer when the piece is this close to the goal line
+    recaptureReach: 110.0,  // how far outside the mouth a piece can be and still be recovered
+    recaptureSpeed: 420.0,  // mm/s while re-capturing
     openMode: 0.0,          // 0 = V3 flanking curve, 1 = direct dash to the drop zone
     blockStart: 0.0,        // >0: from this time left, intercept the opponent's raid path
     blockLead: 260.0,       // how far ahead of the opponent we sit on its path
@@ -1061,7 +1067,19 @@ export class TitanNavAIController {
     // straight back to sweeping the opponent's goal, which keeps their score at zero and
     // therefore keeps their endgame-denial trigger (ownScoredScore >= 1) from ever arming.
     const inWipe = timeLeft > this.T.stageStart || (this.snipeBanked && timeLeft <= this.T.depositAt - 0.8);
-    if (inWipe) {
+    // Never abort a delivery that is already under way: 28 of the remaining failed attempts
+    // were pushes cut off by the endgame sweep. Let the core finish the push first.
+    let deferWipe = false;
+    if (this.T.wipeDefer >= 0.5 && (this.state === "LOCKED_PUSH" || this.state === "GOAL_DEPOSIT") && this.pushedPieceId !== null) {
+      // Only defer while the delivery is actually close to paying off; a push that still has
+      // most of the field to cross must not hold up the endgame sweep.
+      const tr = this.tracks.get(this.pushedPieceId);
+      if (tr) {
+        const dLine = this.team === "A" ? tr.x - 400.0 : 2600.0 - tr.x;
+        deferWipe = dLine < this.T.wipeDeferDist;
+      }
+    }
+    if (inWipe && !deferWipe) {
       this._stageActive = false;
       if (this.snipeWps) {
         this.snipeTimer += dt;
@@ -1565,6 +1583,25 @@ export class TitanNavAIController {
           this.lastCmd = cmd;
           return cmd;
         }
+        // Re-capture. Measured spill geometry is lx~111 (past the wing tip at x=82.8) and
+        // |ly|~158 (just outside the 129.6 mouth). The piece is still ahead of the plate and
+        // only a hand's width outside the mouth — abandoning it and re-approaching from
+        // behind costs a full alignment cycle. Swing the pusher back onto it instead.
+        if (this.T.recaptureOn >= 0.5 && lxP > geom.backX - 20 && lxP < geom.tipX + 230 && Math.abs(lyP) < geom.outerHalfW + this.T.recaptureReach) {
+          const aimYaw = Math.atan2(pp.y - pose.y, pp.x - pose.x);
+          const err = wrapAngle(aimYaw - pose.theta);
+          const cmd = this._applyCbfWallGuard(
+            pose,
+            { v: this.T.recaptureSpeed, omega: clamp(err * 3.2, -cfg.max_omega_rad_s, cfg.max_omega_rad_s) },
+            geom,
+            cfg
+          );
+          this.pushLostTimer = 0.0;
+          this.targetId = pp.id;
+          this.targetPieceInfo = pp;
+          this.lastCmd = cmd;
+          return cmd;
+        }
         // 0.18s single-frame blur debounce while still facing goal
         if (facingGoalHalf && this.pushLostTimer < 0.18) {
           this.pushLostTimer += dt;
@@ -1884,7 +1921,7 @@ export class TitanNavAIController {
     const seatedInMouth =
       lx > geom.backX - 18 &&
       lx < geom.tipX + this.T.seatLx &&
-      Math.abs(ly) < Math.max(72, geom.halfBackW * 0.88) &&
+      Math.abs(ly) < this.T.seatLy &&
       hErr < this.T.seatH;
 
     let cmd;
