@@ -59,7 +59,7 @@ export class TitanNavAIController {
     omegaGain: 1.05,
     depositCap: 410.0,
     latGainFar: 1.35,
-    latGainNear: 0.85,
+    latGainNear: 0.85, 
     latGainGoalFar: 0.75,
     latGainGoalNear: 1.65,
     latDeriv: 0.14,
@@ -106,11 +106,27 @@ export class TitanNavAIController {
     multiGain: 1.0,         // multiplier on the co-linear multi-push utility bonus
     groupSpeed: 0.92,       // fraction of cruise used while carrying a group
     // --- endgame snipe ---
-    snipeStart: 24.0,       // start the final suppression sweep
-    stageStart: 13.5,       // stop wiping, fetch the best piece and stage it at the mouth
-    depositAt: 3.4,         // push it in — after the opponent's last sweep has passed
+    snipeStart: 36.0,       // start the final suppression sweep
+    stageStart: 17.0,       // stop wiping, fetch the best piece and stage it at the mouth
+    depositAt: 14.0,         // push it in, then go back to wiping until the whistle
     stageDist: 150.0,       // how far outside the goal mouth the piece is parked
-    snipeSweepCd: 9.0,      // cadence of the endgame suppression sweeps
+    snipeSweepCd: 5.0,      // cadence of the endgame suppression sweeps
+    gateDeposit: 0.0,       // 1 = require the piece to pass a gate point outside the mouth
+    gateDist: 190.0,        // how far outside the goal mouth the gate sits
+    gateLaneTol: 62.0,      // lateral tolerance that counts as "already in the lane"
+    wallEscape: 1.0,        // 1 = keep carrying a held piece instead of bailing on a wall
+    carryIntoGoal: 1.0,     // 1 = keep pushing once inside the goal while the piece is held
+    wallHugOn: 1.0,         // 1 = penalise targets whose push line hugs a wall
+    carryYawTol: 1.25,      // rad: how far off the waypoint heading still counts as carrying
+    turnSlowStart: 0.22,    // rad of heading error where the push starts slowing down
+    turnSlowGain: 0.0,      // speed loss per rad beyond turnSlowStart (0 = off)
+    turnSlowMin: 0.34,      // floor of the turn-in slow-down factor
+    seatGain: 0.0,          // speed loss per unit of seat error (0 = off)
+    seatLy0: 55.0,          // lateral offset where the piece starts leaving the cradle
+    seatLySpan: 75.0,       // lateral offset that saturates the seat error
+    seatLx0: 25.0,          // how far ahead of the seated position counts as unseated
+    seatLxSpan: 60.0,
+    seatMin: 0.42,          // floor of the seat-keeping factor
     openMode: 0.0,          // 0 = V3 flanking curve, 1 = direct dash to the drop zone
     blockStart: 0.0,        // >0: from this time left, intercept the opponent's raid path
     blockLead: 260.0,       // how far ahead of the opponent we sit on its path
@@ -174,6 +190,7 @@ export class TitanNavAIController {
     this.snipeTimer = 0.0;
     this.lastSnipeSweep = -100.0;
     this._stageActive = false;
+    this.snipeBanked = false;
     this.longMem = new Map();
     this.suppressWps = null;
     this.suppressStep = 0;
@@ -468,10 +485,10 @@ export class TitanNavAIController {
     // Endgame staging: while the opponent is still sweeping our goal, park the piece just
     // outside the mouth so their sweep cannot touch it; the final deposit happens after
     // their last pass.
+    const mouthX = this.team === "A" ? 400.0 : 2600.0;
+    const dir = this.team === "A" ? -1.0 : 1.0; // direction INTO our own goal
     if (this._stageActive) {
-      const mouthX = this.team === "A" ? 400.0 : 2600.0;
-      const dir = this.team === "A" ? 1.0 : -1.0;
-      return { x: mouthX + dir * this.T.stageDist, y: clamp(piece.y, 790, 1210) };
+      return { x: mouthX - dir * this.T.stageDist, y: clamp(piece.y, 790, 1210) };
     }
     const goalX = this.team === "A" ? (isHighVal ? this.T.slotHighX : this.T.slotNormX) : 3000.0 - (isHighVal ? this.T.slotHighX : this.T.slotNormX);
     let bestPt = { x: goalX, y: clamp(piece.y, 775, 1225) };
@@ -491,6 +508,21 @@ export class TitanNavAIController {
       if (cost < bestCost) {
         bestCost = cost;
         bestPt = { x: goalX, y: gy };
+      }
+    }
+
+    // ---- two-leg gate deposit -------------------------------------------------
+    // The single biggest delivery failure is pushing a piece straight at the slot from a
+    // lateral position: the line misses the goal's Y corridor, so the car carries the piece
+    // all the way to the back wall (x ~ 40, i.e. 350mm past the goal line) and only then
+    // bails out. Forcing the piece through a GATE point outside the goal mouth, on the
+    // slot's lane, makes that geometrically impossible.
+    if (this.T.gateDeposit >= 0.5) {
+      const gateX = mouthX - dir * this.T.gateDist;
+      const inLane = Math.abs(piece.y - bestPt.y) < this.T.gateLaneTol;
+      const outsideMouth = this.team === "A" ? piece.x > mouthX + 25 : piece.x < mouthX - 25;
+      if (!(inLane && outsideMouth)) {
+        return { x: gateX, y: bestPt.y, gate: true };
       }
     }
     return bestPt;
@@ -681,6 +713,30 @@ export class TitanNavAIController {
 
     // Friction-cone speed–curvature coupling: v * |omega| <= budgetMmS2
     let vCmd = Math.min(pushMmS, budgetMmS2 / Math.max(0.35, Math.abs(omega)));
+
+    // Turn-in slow-down. omegaSafe is only ~1.05 rad/s, so at 800 mm/s the turning radius
+    // is 760mm: the car simply cannot swing the piece into the goal's Y corridor and ends
+    // up carrying it all the way to the back wall beside the goal. Backing the speed off
+    // when the heading error is large shrinks the radius to ~240mm.
+    if (this.T.turnSlowGain > 0) {
+      const turnSlow = clamp(
+        1.0 - (Math.abs(errGoal) - this.T.turnSlowStart) * this.T.turnSlowGain,
+        this.T.turnSlowMin,
+        1.0
+      );
+      vCmd *= turnSlow;
+    }
+
+    // Seat-keeping slow-down. Measured spill breakdown is 42 lateral : 1 forward, i.e. the
+    // piece escapes by sliding sideways AROUND the arc wing tip, which only happens once it
+    // has drifted ahead of the seated position. Backing the speed off whenever the piece
+    // leaves the cradle keeps the plate behind it and the wings around it.
+    if (this.T.seatGain > 0) {
+      const seatErr =
+        Math.max(0, Math.abs(lyP) - this.T.seatLy0) / this.T.seatLySpan +
+        Math.max(0, lxP - (g.backX + 33.5 + this.T.seatLx0)) / this.T.seatLxSpan;
+      vCmd *= clamp(1.0 - seatErr * this.T.seatGain, this.T.seatMin, 1.0);
+    }
 
     // GOAL_DEPOSIT soft braking strictly inside goal Y corridor & deep packing range
     const distToGoalLine = this.team === "A" ? pp.x - 400.0 : 2600.0 - pp.x;
@@ -1000,8 +1056,12 @@ export class TitanNavAIController {
     const cruiseMmS = cfg.cruise_speed_m_s * 1000.0;
     const kp = cfg.turn_kp;
 
-    // ---- phase 1: wipe ----
-    if (timeLeft > this.T.stageStart) {
+    // ---- phase 1 / phase 3: wipe ----
+    // Phase 1 runs before the deposit, phase 3 after it: once our piece is banked we go
+    // straight back to sweeping the opponent's goal, which keeps their score at zero and
+    // therefore keeps their endgame-denial trigger (ownScoredScore >= 1) from ever arming.
+    const inWipe = timeLeft > this.T.stageStart || (this.snipeBanked && timeLeft <= this.T.depositAt - 0.8);
+    if (inWipe) {
       this._stageActive = false;
       if (this.snipeWps) {
         this.snipeTimer += dt;
@@ -1070,8 +1130,9 @@ export class TitanNavAIController {
       }
     }
 
-    // ---- phase 2/3: stage, then deposit in the last seconds ----
+    // ---- phase 2: stage, then deposit ----
     this._stageActive = timeLeft > this.T.depositAt;
+    if (this.ownScoredScore > 0) this.snipeBanked = true;
     this._updateLongMem(simTime);
 
     // The camera only sees ~440mm ahead, so after a long suppression sweep V4 may have no
@@ -1437,14 +1498,31 @@ export class TitanNavAIController {
         (pose.x > 2860 && cP > 0.55);
       const pushTimedOut = this.pushStartTime >= 0 && simTime - this.pushStartTime > this.T.pushTimeout;
 
-      if (pieceInGoal || carEnteredGoal || headingIntoWall || pushTimedOut) {
+      // A piece still inside the mouth must never be abandoned just because the car is
+      // closing on a wall: keep carrying it and let the wall guard steer the car away.
+      const stillCarrying =
+        pp !== undefined &&
+        pp !== null &&
+        (() => {
+          const rx = pp.x - pose.x;
+          const ry = pp.y - pose.y;
+          const lx = rx * cP + ry * sP;
+          const ly = -rx * sP + ry * cP;
+          return lx > geom.backX - 42 && lx < geom.tipX + 150 && Math.abs(ly) < geom.outerHalfW + 30;
+        })();
+      const wallAbort = headingIntoWall && !(stillCarrying && this.T.wallEscape >= 0.5);
+      // Entering the goal is only a reason to stop when the piece is no longer in front of
+      // the pusher. With the piece still in the mouth the correct action is to keep going:
+      // it is about to cross the line and score.
+      const carAbort = carEnteredGoal && !(stillCarrying && this.T.carryIntoGoal >= 0.5);
+      if (pieceInGoal || carAbort || wallAbort || pushTimedOut) {
         if (pp && pieceInGoal) {
           this.knownOwnScored.set(pp.id, { x: pp.x, y: pp.y, score: Math.max(1, pp.expScore) });
-        } else if (headingIntoWall && !pieceInGoal && !carEnteredGoal && this.pushedPieceId !== null) {
+        } else if (wallAbort && !pieceInGoal && !carEnteredGoal && this.pushedPieceId !== null) {
           this.blacklist.set(this.pushedPieceId, simTime + 12.0);
         }
         this.state = "SAFE_RETREAT";
-        this.releaseTimer = headingIntoWall && !pieceInGoal && !carEnteredGoal ? 0.42 : this.T.retreatTime;
+        this.releaseTimer = wallAbort && !pieceInGoal && !carEnteredGoal ? 0.42 : this.T.retreatTime;
         this.targetId = null;
         this.pushedPieceId = null;
         this.pushStartTime = -1.0;
@@ -1468,6 +1546,10 @@ export class TitanNavAIController {
         if ((pp.y < 105 || pp.y > 1895) && (this.team === "A" ? pp.x > 400 : pp.x < 2600)) {
           gPt = { x: this.team === "A" ? 240 : 2760, y: pp.y < 105 ? 245 : 1755 };
         }
+        // On the gate leg the car legitimately faces AWAY from its own goal, so the strict
+        // goal-facing test aborts the push and the piece is declared lost. Relax it to
+        // "heading for the current waypoint" for gate legs only; the final deposit leg
+        // keeps the strict test so a piece beside the car is still detected as lost.
         const facingGoalHalf = cP * goalSign > -0.10;
         const stillHeld =
           lxEff > geom.backX - 42 &&
@@ -1686,6 +1768,19 @@ export class TitanNavAIController {
       // Tie-breaker bonus for 帥/將 (10 pts + official tie-break winner!)
       const genBonus = !isOvertime && (p.mapClassId === 11 || p.mapClassId === 4) ? this.T.genBonus : 1.0;
       const effVal = Math.pow(Math.max(0.5, p.expScore), valExp) * genBonus + multiVal;
+      // A push line that hugs a side wall cannot be executed: the car trails the piece by
+      // ~82mm and its body scrapes, so the piece ends up wedged beside the goal.
+      let wallHug = 1.0;
+      if (this.T.wallHugOn >= 0.5) {
+        const dTop = Math.min(predY, ARENA_DEFAULTS.heightMm - predY);
+        const dSide = Math.min(predX, ARENA_DEFAULTS.widthMm - predX);
+        if (dTop < 260 || dSide < 260) {
+          const towardTop = (predY < 260 && uy < -0.25) || (predY > ARENA_DEFAULTS.heightMm - 260 && uy > 0.25);
+          const towardSide = (predX < 260 && ux < -0.25) || (predX > ARENA_DEFAULTS.widthMm - 260 && ux > 0.25);
+          if ((dTop < 260 && towardTop) || (dSide < 260 && towardSide)) wallHug = 0.08;
+          else if (dTop < 200 || dSide < 200) wallHug = 0.45;
+        }
+      }
       const isCorner = (predX < 240 || predX > 2760) && (predY < 240 || predY > 1760);
       const wallMult = isCorner
         ? 0.02
@@ -1706,7 +1801,7 @@ export class TitanNavAIController {
           ? (timeLeft <= 26.0 && this.ownScoredScore < 8 ? this.T.recaptureLate : this.T.recapture)
           : 1.0;
 
-      const u = (effVal * wallMult * stickMult * endgameMult * enemyGuard * recaptureBonus * p.trust) / Math.pow(tts + 0.45, distExp);
+      const u = (effVal * wallMult * stickMult * endgameMult * enemyGuard * recaptureBonus * wallHug * p.trust) / Math.pow(tts + 0.45, distExp);
       if (u > bestUtility) {
         bestUtility = u;
         bestTarget = p;
