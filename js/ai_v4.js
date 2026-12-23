@@ -1,23 +1,18 @@
 /**
- * V4 TitanNav Autonomous PVP AI Controller (`v4_titan`) — tunable clone of the V3 core.
+ * V4 TitanNav Autonomous PVP AI Controller (`v4_titan`).
  *
- * V4 is V3's navigation core with every hand-tuned constant exposed through
- * `TitanNavAIController.TUNE`, re-optimised for the real CAD arc-cradle pusher
- * (180mm plate + two 90deg R34.63 wings) instead of the old straight flared funnel,
- * plus the raid-immune shallow lane deposit and the hardware-envelope cruise speed.
+ * Upgraded architecture fixing endgame belief blindness, stale perceivedPieces resurrection,
+ * single-lane shallow sweeps, premature back-wall CBF bounce, static TUNE mutation, and
+ * Golden Goal overtime own-goals / corner traps:
+ * 1) Post-wipe fresh Bayesian belief tracking (LiDAR sweep-span detection + stale memory gate)
+ * 2) Turn-in slow-down friction-cone push control tuned for the real CAD arc-cradle pusher
+ * 3) First-bank + midfield-gated deep rectangular enemy-goal lockdown (`deepX=2825/175`, `frontX=2655/345`)
+ * 4) Tight wall-glide enemy-goal CBF (`dtLook=0.08`, `pad=10mm`) keeping full sweep speed on the back wall
+ * 5) 2-tier directional anti-foul speed cap & instance-safe `_activeTune` (zero static TUNE mutation)
+ * 6) Clean one-way enemy-third exit, dead-center aim & corner/enemy-third pruning in Golden Goal OT
  *
- * V3 itself is left byte-identical so the A/B comparison stays honest.
- * 100% hardware-identical fair play — strictly consumes ONLY private `perception` state
- * (pose, perceivedPieces, lastVisibleDets, lastBlurMm, enemyTrack) and obeys ALL hardware
- * & speed limits. Zero ground-truth access. V1 and V2 remain untouched.
- *
- * 6 Integrated Architectural Upgrades over V2:
- * 1) Bayesian Multi-Frame Vision Fusion (14-class blur-weighted voting + velocity alpha-beta filter)
- * 2) Friction-Cone Coupled Push Control + Coaxial Soft-Dock + Damped PD Lateral Servoing
- * 3) Zero-Collateral Lane-Cleared Deep Goal Deposit (soft braking) + Safe ω=0 Retreat
- * 4) Discrete-Time 6-Corner Rotational+Translational Scrape-Free CBF Wall Guard & Keep-Out Routing
- * 5) Doorway-Anchored Goalkeeper Defense (`IRON_DEFEND`) + Directional Anti-Foul Speed Cap
- * 6) Surgical Enemy-Goal Raid, Dual-Lane Endgame Denial Loop & Golden Goal Overtime Blitz
+ * V1, V2, and V3 remain byte-identical. 100% hardware-identical fair play — strictly consumes
+ * ONLY private `perception` state and obeys ALL hardware & speed limits. Zero ground-truth access.
  */
 
 import { ARENA_DEFAULTS, CAD_FIXED, CLASS_BY_ID } from "./defaults.js";
@@ -64,8 +59,8 @@ export class TitanNavAIController {
     latGainGoalNear: 1.65,
     latDeriv: 0.14,
     latDerivNear: 0.12,
-    slotHighX: 140.0,
-    slotNormX: 255.0,
+    slotHighX: 150.0,
+    slotNormX: 235.0,
     slotBlockR: 95.0,
     slotBlockW: 9.5,
     slotEndR: 130.0,
@@ -74,7 +69,7 @@ export class TitanNavAIController {
     dockSpeed: 650.0,
     dockSpeedSlow: 480.0,
     pushTimeout: 10.5,
-    retreatTime: 1.05,
+    retreatTime: 1.10,
     retreatSpeed: 0.9,
     openTime: 4.2,
     steerTurnStop: 1.75,
@@ -82,7 +77,7 @@ export class TitanNavAIController {
     steerSlowFrac: 0.28,
     antiFoulSpeed: 380.0,
     antiFoulDist: 330.0,
-    genBonus: 1.25,
+    genBonus: 2.2,
     stickMult: 1.42,
     recapture: 2.4,
     recaptureLate: 3.2,
@@ -106,8 +101,8 @@ export class TitanNavAIController {
     groupMin: 2.0,          // minimum pieces in the mouth to engage group push
     multiGain: 1.0,         // multiplier on the co-linear multi-push utility bonus
     groupSpeed: 0.92,       // fraction of cruise used while carrying a group
-    // --- endgame snipe ---
-    snipeStart: 36.0,       // start the final suppression sweep
+    // --- endgame snipe (legacy key retained for external tuning tools; disabled) ---
+    snipeStart: 0.0,        // disabled — replaced by first-bank deep rectangular lockdown
     stageStart: 17.0,       // stop wiping, fetch the best piece and stage it at the mouth
     depositAt: 14.0,         // push it in, then go back to wiping until the whistle
     stageDist: 150.0,       // how far outside the goal mouth the piece is parked
@@ -120,7 +115,7 @@ export class TitanNavAIController {
     wallHugOn: 1.0,         // 1 = penalise targets whose push line hugs a wall
     carryYawTol: 1.25,      // rad: how far off the waypoint heading still counts as carrying
     turnSlowStart: 0.22,    // rad of heading error where the push starts slowing down
-    turnSlowGain: 0.0,      // speed loss per rad beyond turnSlowStart (0 = off)
+    turnSlowGain: 0.45,     // speed loss per rad beyond turnSlowStart (shrinks turn radius)
     turnSlowMin: 0.34,      // floor of the turn-in slow-down factor
     seatGain: 0.0,          // speed loss per unit of seat error (0 = off)
     seatLy0: 55.0,          // lateral offset where the piece starts leaving the cradle
@@ -141,7 +136,7 @@ export class TitanNavAIController {
   };
 
   get T() {
-    return TitanNavAIController.TUNE;
+    return this._activeTune || TitanNavAIController.TUNE;
   }
 
   constructor(team) {
@@ -210,6 +205,27 @@ export class TitanNavAIController {
     this.lastRaidEnd = -100.0;
     this.denialActive = false;
     this.denialLane = 0;
+
+    // 5) Instance-safe tuning, post-wipe belief gating & deep rectangular lockdown state
+    this._activeTune = null;
+    this._inOtMode = false;
+    this.otApronFlip = 0;
+    this.enemyInOwnGoalTime = 0.0;
+    this.enemyGoalMinY = Infinity;
+    this.enemyGoalMaxY = -Infinity;
+    this.lastOwnGoalWipeT = -100.0;
+    this.wipedScoredIds = new Map();
+    this.lockdownActive = false;
+    this.lockEngagedEnemyGoal = false;
+    this.lockWps = null;
+    this.lockStep = 0;
+    this.lockTimer = 0.0;
+    this.wpTimer = 0.0;
+    this.wpBestDist = Infinity;
+    this.wpNoProg = 0.0;
+    this.lastLockSweep = -100.0;
+    this.enemyEnteredGoal = false;
+    this._syncDt = 1 / 120;
   }
 
   _openingWaypoints() {
@@ -368,6 +384,7 @@ export class TitanNavAIController {
   }
 
   _syncBelief(simTime, pose, perception, cfg) {
+    const dt = this._syncDt || 1 / 120;
     const geom = getCarGeometry(cfg);
     const enemy = perception.enemyTrack;
     const hasEnemy = cfg.enemy_tracker_enabled && enemy.state !== "LOST";
@@ -380,31 +397,51 @@ export class TitanNavAIController {
     if (hasEnemy) {
       const enemyInOwnGoal =
         this.team === "A"
-          ? enemy.x < 460 && enemy.y > 650 && enemy.y < 1350
-          : enemy.x > 2540 && enemy.y > 650 && enemy.y < 1350;
+          ? enemy.x < 465 && enemy.y > 630 && enemy.y < 1370
+          : enemy.x > 2535 && enemy.y > 630 && enemy.y < 1370;
       if (enemyInOwnGoal) {
+        this.enemyInOwnGoalTime += dt;
+        this.enemyGoalMinY = Math.min(this.enemyGoalMinY, enemy.y);
+        this.enemyGoalMaxY = Math.max(this.enemyGoalMaxY, enemy.y);
         this.lastRaidAlertTime = simTime;
         const predExitY = Math.abs(enemy.vy) > 150
-          ? (enemy.vy < 0 ? 460 : 1540)
-          : (enemy.y >= 1000 ? 1520 : 480);
+          ? (enemy.vy < 0 ? 480 : 1520)
+          : (enemy.y >= 1000 ? 1500 : 500);
         this.lastRaidExitPt = {
-          x: this.team === "A" ? clamp(enemy.x + 120, 250, 700) : clamp(enemy.x - 120, 2300, 2750),
+          x: this.team === "A" ? clamp(enemy.x + 140, 280, 620) : clamp(enemy.x - 140, 2380, 2720),
           y: predExitY,
         };
+        const hitR = Math.hypot(enemy.vx, enemy.vy) > 250 ? 440 : 395;
         for (const [id, info] of this.knownOwnScored) {
-          if (Math.hypot(info.x - enemy.x, info.y - enemy.y) < 365) {
+          if (Math.hypot(info.x - enemy.x, info.y - enemy.y) < hitR) {
             this.knownOwnScored.delete(id);
+            this.wipedScoredIds.set(id, simTime);
           }
+        }
+        const sweptSpan = this.enemyGoalMaxY - this.enemyGoalMinY;
+        if ((sweptSpan > 340 && this.enemyInOwnGoalTime > 0.70) || this.enemyInOwnGoalTime > 1.55) {
+          for (const [id] of this.knownOwnScored) this.wipedScoredIds.set(id, simTime);
+          this.knownOwnScored.clear();
+          this.lastOwnGoalWipeT = simTime;
+        }
+      } else {
+        this.enemyInOwnGoalTime = Math.max(0.0, this.enemyInOwnGoalTime - dt * 0.5);
+        if (this.enemyInOwnGoalTime <= 0.01) {
+          this.enemyGoalMinY = Infinity;
+          this.enemyGoalMaxY = -Infinity;
         }
       }
 
-      const enemyInEnemyGoal =
+      const inEnemyGoal =
         this.team === "A"
-          ? enemy.x > 2520 && enemy.y > 660 && enemy.y < 1340
-          : enemy.x < 480 && enemy.y > 660 && enemy.y < 1340;
-      if (enemyInEnemyGoal && simTime - this.lastEnemyGoalVisitT > 6.0) {
-        this.enemyGoalVisits++;
-        this.lastEnemyGoalVisitT = simTime;
+          ? enemy.x > 2500 && enemy.y > 640 && enemy.y < 1360
+          : enemy.x < 500 && enemy.y > 640 && enemy.y < 1360;
+      if (inEnemyGoal) {
+        if (simTime - this.lastLockSweep > 0.9) this.enemyEnteredGoal = true;
+        if (simTime - this.lastEnemyGoalVisitT > 5.5) {
+          this.enemyGoalVisits++;
+          this.lastEnemyGoalVisitT = simTime;
+        }
       }
     }
 
@@ -418,7 +455,7 @@ export class TitanNavAIController {
       }
     }
 
-    // Sync any perceivedPieces IDs (handles ideal_perception and initial seeding)
+    // Sync any perceivedPieces IDs with fresh-only post-wipe gating (blocks 100s stale resurrection)
     const seenIds = new Set();
     let eVisScore = 0.0;
     for (const [id, p] of perception.perceivedPieces) {
@@ -428,13 +465,22 @@ export class TitanNavAIController {
       }
       const tr = this.tracks.get(id);
       if (tr) {
-        if (tr.pOwn >= 0.56) {
-          if (isInGoalBox(tr, this.team, 35.0)) {
-            this.knownOwnScored.set(id, { x: tr.x, y: tr.y, score: Math.max(1, tr.expScore) });
-          } else {
-            this.knownOwnScored.delete(id);
+        const freshlyObserved = simTime - p.lastSeen < 0.65;
+        const wipeT = Math.max(this.lastOwnGoalWipeT, this.wipedScoredIds.get(id) ?? -100.0);
+        const postWipe = p.lastSeen > wipeT + 0.15;
+        if (this.knownOwnScored.has(id)) {
+          if (freshlyObserved) {
+            if (!isInGoalBox(tr, this.team, 33.5)) this.knownOwnScored.delete(id);
+            else if (!idealMode && tr.pOwn < 0.40 && tr.obsCount >= 3) this.knownOwnScored.delete(id);
+            else if (isInGoalBox(tr, this.team, 38.0)) this.knownOwnScored.set(id, { x: tr.x, y: tr.y, score: Math.max(1, tr.expScore) });
           }
-        } else if (tr.pOwn < 0.44 && isInGoalBox(tr, oppTeam, 35.0)) {
+        } else if (freshlyObserved && postWipe) {
+          const ownConfirmed = idealMode || (tr.pOwn >= 0.64 && (tr.obsCount >= 2 || tr.pOwn >= 0.78));
+          if (ownConfirmed && isInGoalBox(tr, this.team, 42.0)) {
+            this.knownOwnScored.set(id, { x: tr.x, y: tr.y, score: Math.max(1, tr.expScore) });
+          }
+        }
+        if (tr.pOwn < 0.44 && isInGoalBox(tr, oppTeam, 35.0) && simTime - p.lastSeen < 2.0) {
           eVisScore += CLASS_BY_ID[tr.mapClassId].score;
         }
       }
@@ -444,18 +490,15 @@ export class TitanNavAIController {
     // 3) Push-continuity: predict held piece against backplate during brief camera near-rim drops
     if ((this.state === "LOCKED_PUSH" || this.state === "GOAL_DEPOSIT") && this.pushedPieceId !== null) {
       const tr = this.tracks.get(this.pushedPieceId);
-      if (tr) {
-        const age = simTime - tr.lastSeen;
-        if (age > 0.12 && age < 2.6) {
-          tr.x = pose.x + (geom.backX + ARENA_DEFAULTS.pieceRadiusMm + 4.0) * c;
-          tr.y = pose.y + (geom.backX + ARENA_DEFAULTS.pieceRadiusMm + 4.0) * s;
-          tr.vx = Math.cos(pose.theta) * 500;
-          tr.vy = Math.sin(pose.theta) * 500;
-        }
+      if (tr && simTime - tr.lastSeen > 0.12 && simTime - tr.lastSeen < 2.6) {
+        tr.x = pose.x + (geom.backX + ARENA_DEFAULTS.pieceRadiusMm + 4.0) * c;
+        tr.y = pose.y + (geom.backX + ARENA_DEFAULTS.pieceRadiusMm + 4.0) * s;
+        tr.vx = Math.cos(pose.theta) * 500;
+        tr.vy = Math.sin(pose.theta) * 500;
       }
     }
 
-    // 4) Expire blacklist & stale tracks; discount unseen pieces hit by enemy
+    // 4) Expire blacklist & stale tracks; discount unseen pieces hit by enemy; prune OT traps
     for (const [id, expT] of this.blacklist) {
       if (simTime >= expT) this.blacklist.delete(id);
     }
@@ -465,11 +508,29 @@ export class TitanNavAIController {
         this.tracks.delete(id);
         continue;
       }
-      if (hasEnemy && !isHeld && simTime - tr.lastSeen > 0.35) {
-        if (Math.hypot(tr.x - enemy.x, tr.y - enemy.y) < 155) {
-          tr.trust *= 0.72;
-          if (tr.trust < 0.25) this.tracks.delete(id);
+      if (hasEnemy && !isHeld && simTime - tr.lastSeen > 0.35 && Math.hypot(tr.x - enemy.x, tr.y - enemy.y) < 155) {
+        tr.trust *= 0.72;
+        if (tr.trust < 0.25) {
+          this.tracks.delete(id);
+          continue;
         }
+      }
+      if (this._inOtMode && !isHeld) {
+        if (this.team === "A" ? tr.x > 2150 : tr.x < 850) {
+          this.tracks.delete(id);
+          continue;
+        }
+        if ((tr.y < 220 || tr.y > 1780) && (this.team === "A" ? tr.x < 340 : tr.x > 2660)) {
+          this.tracks.delete(id);
+          continue;
+        }
+      }
+    }
+
+    this._updateLongMem(simTime);
+    for (const [id, m] of this.longMem) {
+      if (!this.tracks.has(id) && Math.hypot(pose.x - m.x, pose.y - m.y) < 280.0 && simTime - m.t > 1.0) {
+        this.longMem.delete(id);
       }
     }
 
@@ -488,6 +549,10 @@ export class TitanNavAIController {
    * ALL already-scored own pieces to eliminate billiard splash self-knockouts!
    */
   _chooseClearGoalSlot(piece, isHighVal = false) {
+    if (this._inOtMode) {
+      const gx = this.team === "A" ? 285.0 : 2715.0;
+      return { x: gx, y: clamp(piece.y, 840, 1160) };
+    }
     // Endgame staging: while the opponent is still sweeping our goal, park the piece just
     // outside the mouth so their sweep cannot touch it; the final deposit happens after
     // their last pass.
@@ -535,6 +600,20 @@ export class TitanNavAIController {
   }
 
   _pickExploreWaypoint(pose, simTime) {
+    if (this._inOtMode) {
+      if (this.lastRaidExitPt && simTime - this.lastRaidAlertTime < 22.0) {
+        if (Math.hypot(pose.x - this.lastRaidExitPt.x, pose.y - this.lastRaidExitPt.y) > 220) {
+          return this.lastRaidExitPt;
+        }
+        this.lastRaidExitPt = null;
+      }
+      const aprons = this.team === "A"
+        ? [{ x: 560, y: 1420 }, { x: 560, y: 580 }, { x: 1050, y: 1000 }, { x: 1450, y: 720 }, { x: 1450, y: 1280 }]
+        : [{ x: 2440, y: 580 }, { x: 2440, y: 1420 }, { x: 1950, y: 1000 }, { x: 1550, y: 1280 }, { x: 1550, y: 720 }];
+      const cur = aprons[this.otApronFlip % aprons.length];
+      if (Math.hypot(pose.x - cur.x, pose.y - cur.y) < 230) this.otApronFlip++;
+      return aprons[this.otApronFlip % aprons.length];
+    }
     if (this.lastRaidExitPt && simTime - this.lastRaidAlertTime < 12.0) {
       if (Math.hypot(pose.x - this.lastRaidExitPt.x, pose.y - this.lastRaidExitPt.y) > 220) {
         return this.lastRaidExitPt;
@@ -769,6 +848,47 @@ export class TitanNavAIController {
    * at both t and t+dtLook so swinging corners never scrape or slam into walls.
    */
   _applyCbfWallGuard(pose, cmd, geom, cfg) {
+    if (this.lockWps || this.state === "SURGICAL_RAID") {
+      const W = ARENA_DEFAULTS.widthMm;
+      const H = ARENA_DEFAULTS.heightMm;
+      const inOppGoalZone = (this.team === "A" ? pose.x > 2450 : pose.x < 550) && pose.y > 240 && pose.y < H - 240;
+      if (inOppGoalZone) {
+        const s0 = Math.sin(pose.theta);
+        const safeDeepX = this.team === "A" ? pose.x < 2856 : pose.x > 144;
+        if (Math.abs(s0) > 0.62) {
+          if (safeDeepX) return cmd;
+          const nudgeDir = (this.team === "A" ? 1.0 : -1.0) * (s0 >= 0 ? 1.0 : -1.0);
+          return {
+            v: cmd.v,
+            omega: clamp(cmd.omega + nudgeDir * 1.1, -cfg.max_omega_rad_s, cfg.max_omega_rad_s),
+          };
+        }
+        const corners = [
+          { x: geom.tipX, y: geom.outerHalfW },
+          { x: geom.tipX, y: -geom.outerHalfW },
+          { x: -CAD_FIXED.bodyRearMm, y: CAD_FIXED.bodyHalfWidthMm },
+          { x: -CAD_FIXED.bodyRearMm, y: -CAD_FIXED.bodyHalfWidthMm },
+        ];
+        const dtLook = 0.08;
+        const pad = 10.0;
+        const c0 = Math.cos(pose.theta);
+        const thP = wrapAngle(pose.theta + cmd.omega * dtLook);
+        const cP = Math.cos(thP);
+        const sP = Math.sin(thP);
+        const xP = pose.x + cmd.v * cP * dtLook;
+        let hitWall = false;
+        for (const pt of corners) {
+          const wx0 = pose.x + pt.x * c0 - pt.y * s0;
+          const wx1 = xP + pt.x * cP - pt.y * sP;
+          if ((wx1 < pad && wx1 < wx0 - 0.5) || (wx1 > W - pad && wx1 > wx0 + 0.5)) {
+            hitWall = true;
+            break;
+          }
+        }
+        if (!hitWall) return cmd;
+        return { v: Math.min(0.0, cmd.v), omega: cmd.omega };
+      }
+    }
     const W = ARENA_DEFAULTS.widthMm;
     const H = ARENA_DEFAULTS.heightMm;
     const corners = [
@@ -840,17 +960,58 @@ export class TitanNavAIController {
   }
 
   _capAntiFoul(cmd, pose, enemy, hasEnemy) {
-    if (!hasEnemy || cmd.v <= this.T.antiFoulSpeed) return cmd;
+    if (!hasEnemy || cmd.v <= 240.0) return cmd;
     const dx = enemy.x - pose.x;
     const dy = enemy.y - pose.y;
     const dE = Math.hypot(dx, dy);
-    if (dE < this.T.antiFoulDist && dE > 1.0) {
-      const cosToEnemy = (dx * Math.cos(pose.theta) + dy * Math.sin(pose.theta)) / dE;
-      if (cosToEnemy > 0.32) {
-        return { v: this.T.antiFoulSpeed, omega: cmd.omega };
-      }
+    if (dE < 360.0 && dE > 1.0) {
+      const cos = (dx * Math.cos(pose.theta) + dy * Math.sin(pose.theta)) / dE;
+      if (dE < 260.0 && cos > 0.18) return { v: Math.min(cmd.v, 250.0), omega: cmd.omega };
+      if (cos > 0.26) return { v: Math.min(cmd.v, 345.0), omega: cmd.omega };
     }
     return cmd;
+  }
+
+  _buildRectSweepWps(pose, enemy, hasEnemy, includeExit = false, timeLeft = 120) {
+    const deepX = this.team === "A" ? 2825 : 175;
+    const frontX = this.team === "A" ? 2655 : 345;
+    const exitX = this.team === "A" ? 2320 : 680;
+    const alreadyAtOppGoal = this.team === "A" ? pose.x > 2450 : pose.x < 550;
+    let enterTop = pose.y >= 1000;
+    if (!(timeLeft <= 22.0 && alreadyAtOppGoal)) {
+      if (hasEnemy && enemy && (this.team === "A" ? enemy.x > 2000 : enemy.x < 1000)) {
+        enterTop = enemy.y < 1000;
+      }
+    }
+    const yHi = timeLeft <= 22.0 ? 1465 : 1495;
+    const yLo = timeLeft <= 22.0 ? 535 : 505;
+    const wps = enterTop
+      ? [{ x: deepX, y: 1425 }, { x: deepX, y: yLo }, { x: frontX, y: yLo }, { x: frontX, y: yHi }]
+      : [{ x: deepX, y: 575 }, { x: deepX, y: yHi }, { x: frontX, y: yHi }, { x: frontX, y: yLo }];
+    if (includeExit) wps.push({ x: exitX, y: enterTop ? yHi : yLo });
+    return wps;
+  }
+
+  _bestRememberedHome(pose, simTime) {
+    if (this.lastRaidExitPt && simTime - this.lastRaidAlertTime < 16.0) {
+      if (Math.hypot(pose.x - this.lastRaidExitPt.x, pose.y - this.lastRaidExitPt.y) > 220) {
+        return this.lastRaidExitPt;
+      }
+    }
+    let best = null, bestCost = Infinity;
+    const goalX = this.team === "A" ? 340 : 2660;
+    for (const m of this.longMem.values()) {
+      if (this.blacklist.has(m.id) || isInGoalBox(m, this.team, 35.0)) continue;
+      if (this._inOtMode) {
+        if (this.team === "A" ? m.x > 2050 : m.x < 950) continue;
+        if ((m.y < 220 || m.y > 1780) && (this.team === "A" ? m.x < 340 : m.x > 2660)) continue;
+      }
+      const dCar = Math.hypot(m.x - pose.x, m.y - pose.y);
+      if (dCar < 210) continue;
+      const cost = dCar * 0.72 + Math.hypot(m.x - goalX, m.y - 1000) * 1.55 + (simTime - m.t) * 16.0;
+      if (cost < bestCost) { bestCost = cost; best = m; }
+    }
+    return best;
   }
 
   /* ================================================================== */
@@ -876,101 +1037,7 @@ export class TitanNavAIController {
     return this._coreRunPushControl(dt, pose, pp, gPt, cfg, v, g);
   }
 
-  /**
-   * Single-deposit suppression.
-   *
-   * V3 only launches a raid when it has observed us entering our own goal twice
-   * (`enemyGoalVisits >= 2`), or when its camera can see >= 5 of our scored points
-   * (`enemyScoredVis >= 5`). One single deposit keeps both counters below those
-   * thresholds for the whole match, so V3 never raids us — while we sweep its goal on a
-   * fixed cadence and keep its score at zero. Our one piece (the general, 10 points) is
-   * therefore untouchable and decides the match.
-   */
-  _suppressCommand(dt, simTime, pose, perception, cfg, matchDurationS) {
-    const geom = getCarGeometry(cfg);
-    const enemy = perception.enemyTrack;
-    const hasEnemy = cfg.enemy_tracker_enabled && enemy.state !== "LOST";
-    const cruiseMmS = cfg.cruise_speed_m_s * 1000.0;
-    const kp = cfg.turn_kp;
-    const timeLeft = Math.max(0.0, matchDurationS - simTime);
-
-    // ---- continue an in-flight sweep ----
-    if (this.suppressWps) {
-      this.suppressTimer += dt;
-      const wp = this.suppressWps[this.suppressStep];
-      if (wp && Math.hypot(wp.x - pose.x, wp.y - pose.y) < 170) this.suppressStep++;
-      if (this.suppressStep >= this.suppressWps.length || this.suppressTimer > 7.5) {
-        this.suppressWps = null;
-        this.lastSuppressSweep = simTime;
-        this.state = "BAYES_SWEEP";
-        this.stateTimer = 0;
-      } else {
-        const cur = this.suppressWps[this.suppressStep];
-        let cmd = this._steerFree(pose, cur.x, cur.y, cruiseMmS, kp, cfg, enemy, false, true, null, [], geom, true);
-        cmd = this._capAntiFoul(cmd, pose, enemy, hasEnemy);
-        this.planLine = [{ x: pose.x, y: pose.y }, ...this.suppressWps.slice(this.suppressStep)];
-        this.targetPieceInfo = null;
-        this.targetId = null;
-        this.pushedPieceId = null;
-        this.lastCmd = cmd;
-        return cmd;
-      }
-    }
-
-    // ---- launch the next sweep when the cooldown expires ----
-    // The last stretch is where the match is decided: sweep at a tight cadence so the
-    // opponent has no time to rebuild between our passes.
-    const cooldown = timeLeft <= this.T.suppressEndgameT ? this.T.suppressEndgameCd : this.T.suppressCooldown;
-    if (simTime - this.lastSuppressSweep >= cooldown) {
-      const sweepX = this.T.suppressSweepX > 1.0 ? this.T.suppressSweepX : this.team === "A" ? 2760 : 240;
-      const exitX = this.team === "A" ? 2330 : 670;
-      const topFirst = pose.y >= 1000;
-      this.suppressWps = topFirst
-        ? [
-            { x: sweepX, y: 1365 },
-            { x: sweepX, y: 560 },
-            { x: exitX, y: 560 },
-          ]
-        : [
-            { x: sweepX, y: 635 },
-            { x: sweepX, y: 1440 },
-            { x: exitX, y: 1440 },
-          ];
-      this.suppressStep = 0;
-      this.suppressTimer = 0.0;
-      this.state = "SURGICAL_RAID";
-      this.stateTimer = 0;
-      const cur = this.suppressWps[0];
-      let cmd = this._steerFree(pose, cur.x, cur.y, cruiseMmS, kp, cfg, enemy, false, true, null, [], geom, true);
-      cmd = this._capAntiFoul(cmd, pose, enemy, hasEnemy);
-      this.planLine = [{ x: pose.x, y: pose.y }, ...this.suppressWps];
-      this.targetPieceInfo = null;
-      this.targetId = null;
-      this.pushedPieceId = null;
-      this.lastCmd = cmd;
-      return cmd;
-    }
-
-    // ---- between sweeps: loiter in front of the enemy goal, ready to strike ----
-    const stage = this.team === "A" ? { x: 2150, y: pose.y >= 1000 ? 1500 : 500 } : { x: 850, y: pose.y >= 1000 ? 1500 : 500 };
-    let cmd = this._steerFree(pose, stage.x, stage.y, cruiseMmS * 0.8, kp, cfg, enemy, hasEnemy, false, null, [], geom, true);
-    cmd = this._capAntiFoul(cmd, pose, enemy, hasEnemy);
-    this.planLine = [{ x: pose.x, y: pose.y }, stage];
-    this.targetPieceInfo = null;
-    this.targetId = null;
-    this.pushedPieceId = null;
-    this.lastCmd = cmd;
-    void timeLeft;
-    return cmd;
-  }
-
-  /**
-   * Group push: the 259mm arc mouth holds three 67mm pieces abreast. Steering on the
-   * centroid of everything currently inside the mouth carries the whole group into the
-   * goal in a SINGLE goal entry — which both triples the scoring rate and keeps the
-   * opponent's `enemyGoalVisits` counter at 1, so its raid logic never arms.
-   */
-  /** Long-term memory of every own piece ever seen (used only by the endgame staging). */
+  /** Long-term memory of every own piece ever seen (used for post-sweep re-banking & OT recovery). */
   _updateLongMem(simTime) {
     for (const [id, tr] of this.tracks) {
       if (tr.pOwn < 0.56) continue;
@@ -1038,201 +1105,298 @@ export class TitanNavAIController {
     return { v: out.v, omega: out.omega, n, scored };
   }
 
-  /**
-   * Endgame snipe.
-   *
-   * The opponent's endgame denial loop re-sweeps our goal every ~4s until the final
-   * whistle, so anything we bank before the last pass is worthless. The only piece that
-   * survives is one deposited AFTER that last pass. V4 therefore:
-   *   1) wipes the opponent's goal in the closing phase (their score goes to zero and
-   *      their denial trigger needs ownScoredScore >= 1),
-   *   2) parks its best remaining piece just outside its own goal mouth, where the sweep
-   *      lane cannot reach it,
-   *   3) pushes it in during the final ~3s, when the opponent has no time to answer.
-   */
-  _endgameCommand(dt, simTime, pose, perception, cfg, matchDurationS) {
-    const timeLeft = Math.max(0.0, matchDurationS - simTime);
-    if (timeLeft > this.T.snipeStart) {
-      this._stageActive = false;
-      return null;
-    }
+  computeCommand(dt, simTime, perception, cfg, matchDurationS = ARENA_DEFAULTS.matchDurationS) {
+    this._syncDt = dt;
+    const isOvertime = simTime >= matchDurationS + 0.02;
+    this._inOtMode = isOvertime;
+    const timeLeft = isOvertime ? 60.0 : Math.max(0.0, matchDurationS - simTime);
+    const pose = perception.pose;
     const geom = getCarGeometry(cfg);
-    const enemy = perception.enemyTrack;
-    const hasEnemy = cfg.enemy_tracker_enabled && enemy.state !== "LOST";
     const cruiseMmS = cfg.cruise_speed_m_s * 1000.0;
     const kp = cfg.turn_kp;
+    const enemy = perception.enemyTrack;
+    const hasEnemy = cfg.enemy_tracker_enabled && enemy.state !== "LOST";
 
-    // ---- phase 1 / phase 3: wipe ----
-    // Phase 1 runs before the deposit, phase 3 after it: once our piece is banked we go
-    // straight back to sweeping the opponent's goal, which keeps their score at zero and
-    // therefore keeps their endgame-denial trigger (ownScoredScore >= 1) from ever arming.
-    const inWipe = timeLeft > this.T.stageStart || (this.snipeBanked && timeLeft <= this.T.depositAt - 0.8);
-    // Never abort a delivery that is already under way: 28 of the remaining failed attempts
-    // were pushes cut off by the endgame sweep. Let the core finish the push first.
-    let deferWipe = false;
-    if (this.T.wipeDefer >= 0.5 && (this.state === "LOCKED_PUSH" || this.state === "GOAL_DEPOSIT") && this.pushedPieceId !== null) {
-      // Only defer while the delivery is actually close to paying off; a push that still has
-      // most of the field to cross must not hold up the endgame sweep.
-      const tr = this.tracks.get(this.pushedPieceId);
-      if (tr) {
-        const dLine = this.team === "A" ? tr.x - 400.0 : 2600.0 - tr.x;
-        deferWipe = dLine < this.T.wipeDeferDist;
+    // Branch 1: Golden Goal Overtime Blitz (clean one-way enemy-third exit + center-goal aim)
+    if (isOvertime) {
+      this.lockdownActive = false;
+      this.lockEngagedEnemyGoal = false;
+      this.lockWps = null;
+      if (this.state === "SURGICAL_RAID" || this.state === "IRON_DEFEND" || this.denialActive) {
+        this.denialActive = false;
+        this.raidWaypoints = null;
+        this.state = "BAYES_SWEEP";
+        this.stateTimer = 0;
+      }
+
+      const inOppThird = this.team === "A" ? pose.x > 2360 : pose.x < 640;
+      if (inOppThird && this.pushedPieceId === null) {
+        this._updateCoverage(simTime, pose, cfg);
+        this._syncBelief(simTime, pose, perception, cfg);
+        const oppSign = this.team === "A" ? 1.0 : -1.0;
+        const facingOppWall = Math.cos(pose.theta) * oppSign > 0.25;
+        let cmd;
+        if (pose.y > 560 && pose.y < 1440 && facingOppWall) {
+          cmd = this._applyCbfWallGuard(pose, { v: -cruiseMmS * 0.90, omega: 0.0 }, geom, cfg);
+          this.planLine = null;
+        } else {
+          const exitX = this.team === "A" ? 2050 : 950;
+          const exitY = (pose.y > 560 && pose.y < 1440)
+            ? pose.y
+            : (pose.y >= 1000 ? Math.max(1560, pose.y) : Math.min(440, pose.y));
+          const clampedExitY = clamp(exitY, 240, 1760);
+          cmd = this._steerFree(pose, exitX, clampedExitY, cruiseMmS, kp, cfg, enemy, hasEnemy, true, null, [], geom, true);
+          this.planLine = [{ x: pose.x, y: pose.y }, { x: exitX, y: clampedExitY }];
+        }
+        cmd = this._capAntiFoul(cmd, pose, enemy, hasEnemy);
+        this.targetPieceInfo = null;
+        this.lastCmd = cmd;
+        return cmd;
+      }
+
+      this._activeTune = {
+        ...TitanNavAIController.TUNE,
+        seatLy: 46.0,
+        seatH: 0.58,
+        wallHugOn: 0.0,
+        turnSlowGain: 0.45,
+        slotHighX: 285.0,
+        slotNormX: 285.0,
+        depositCap: 720.0,
+        arcSpeed: 0.90,
+      };
+      try {
+        const cmd = this._coreComputeCommand(dt, simTime, perception, cfg, matchDurationS);
+        if (this.state === "BAYES_SWEEP") {
+          const mem = this._bestRememberedHome(pose, simTime);
+          if (mem) {
+            const c2 = this._capAntiFoul(
+              this._steerFree(pose, mem.x, mem.y, cruiseMmS, kp, cfg, enemy, hasEnemy, false, null, [], geom, true),
+              pose, enemy, hasEnemy
+            );
+            this.planLine = [{ x: pose.x, y: pose.y }, { x: mem.x, y: mem.y }];
+            this.targetPieceInfo = null;
+            this.lastCmd = c2;
+            return c2;
+          }
+        }
+        return cmd;
+      } finally {
+        this._activeTune = null;
       }
     }
-    if (inWipe && !deferWipe) {
-      this._stageActive = false;
-      if (this.snipeWps) {
-        this.snipeTimer += dt;
-        const wp = this.snipeWps[this.snipeStep];
-        if (wp && Math.hypot(wp.x - pose.x, wp.y - pose.y) < 170) this.snipeStep++;
-        if (this.snipeStep >= this.snipeWps.length || this.snipeTimer > 7.5) {
-          this.snipeWps = null;
-          this.lastSnipeSweep = simTime;
-          this.state = "BAYES_SWEEP";
-          this.stateTimer = 0;
+
+    // Branch 2: Regulation First-Bank + Deep Rectangular Enemy-Goal Lockdown
+    const inPush = (this.state === "LOCKED_PUSH" || this.state === "GOAL_DEPOSIT") && this.pushedPieceId !== null;
+    const inRetreat = this.state === "SAFE_RETREAT" || this.state === "STUCK_RECOVERY";
+    const clearOfOwnGoal = this.team === "A"
+      ? pose.x >= 620 || (pose.x >= 460 && (pose.y < 590 || pose.y > 1410))
+      : pose.x <= 2380 || (pose.x <= 2540 && (pose.y < 590 || pose.y > 1410));
+
+    if (cfg.steal_disrupt_bias >= 0.15) {
+      if (this.lockdownActive && this.ownScoredScore <= 0) {
+        this.lockdownActive = false;
+        this.lockEngagedEnemyGoal = false;
+        this.lockWps = null;
+        this.state = "BAYES_SWEEP";
+        this.stateTimer = 0;
+      } else if (!this.lockdownActive && !inPush && !inRetreat && clearOfOwnGoal && this.ownScoredScore >= 1) {
+        this.lockdownActive = true;
+        this.lockEngagedEnemyGoal = false;
+        this.lockWps = null;
+        this.lastLockSweep = simTime - 10.0;
+        this.enemyEnteredGoal = true;
+      }
+    }
+
+    if (this.lockdownActive) {
+      this.stateTimer += dt;
+      this._updateCoverage(simTime, pose, cfg);
+      this._syncBelief(simTime, pose, perception, cfg);
+
+      if (this.ownScoredScore <= 0) {
+        this.lockdownActive = false;
+        this.lockEngagedEnemyGoal = false;
+        this.lockWps = null;
+        this.state = "BAYES_SWEEP";
+        this.stateTimer = 0;
+      } else {
+        if (!this.lockEngagedEnemyGoal) {
+          const enemyNearOwnBase = hasEnemy && (this.team === "A" ? enemy.x > 2150 : enemy.x < 850);
+          const enemyEmpty = this.enemyGoalVisits === 0 && this.enemyScoredVis === 0;
+          const enemyHeadingAway = hasEnemy && (this.team === "A" ? (enemy.x > 1850 && enemy.vx > 180) : (enemy.x < 1150 && enemy.vx < -180));
+          if (enemyNearOwnBase || enemyEmpty || enemyHeadingAway || timeLeft <= 28.0 || !hasEnemy) {
+            this.lockEngagedEnemyGoal = true;
+          } else {
+            this.state = "IRON_DEFEND";
+            const sx = this.team === "A" ? 1120 : 1880;
+            const sy = clamp(enemy.y, 640, 1360);
+            let cmd = Math.hypot(pose.x - sx, pose.y - sy) < 90
+              ? this._applyCbfWallGuard(pose, { v: 0.0, omega: clamp(wrapAngle(Math.atan2(enemy.y - pose.y, enemy.x - pose.x) - pose.theta) * 5.0, -cfg.max_omega_rad_s, cfg.max_omega_rad_s) }, geom, cfg)
+              : this._steerFree(pose, sx, sy, cruiseMmS * 0.90, kp, cfg, enemy, hasEnemy, false, null, [], geom, true);
+            cmd = this._capAntiFoul(cmd, pose, enemy, hasEnemy);
+            this.planLine = [{ x: pose.x, y: pose.y }, { x: sx, y: sy }];
+            this.targetPieceInfo = null;
+            this.lastCmd = cmd;
+            return cmd;
+          }
+        }
+
+        if (!this.stuckAnchor) {
+          this.stuckAnchor = { x: pose.x, y: pose.y };
+          this.stuckTimer = 0.0;
         } else {
-          const cur = this.snipeWps[this.snipeStep];
-          let cmd = this._steerFree(pose, cur.x, cur.y, cruiseMmS, kp, cfg, enemy, false, true, null, [], geom, true);
-          cmd = this._capAntiFoul(cmd, pose, enemy, hasEnemy);
-          this.planLine = [{ x: pose.x, y: pose.y }, ...this.snipeWps.slice(this.snipeStep)];
+          this.stuckTimer += dt;
+          if (this.stuckTimer >= 0.95) {
+            if (Math.hypot(pose.x - this.stuckAnchor.x, pose.y - this.stuckAnchor.y) < 30.0 && Math.abs(this.lastCmd.v) > 160.0 && Math.abs(this.lastCmd.omega) < 2.2) {
+              if (this.lockWps) {
+                this.lockStep = Math.min(this.lockWps.length, this.lockStep + 1);
+                this.wpTimer = 0.0;
+                this.wpBestDist = Infinity;
+                this.wpNoProg = 0.0;
+              }
+              this.stuckAnchor = { x: pose.x, y: pose.y };
+              this.stuckTimer = 0.0;
+              const rec = this._applyCbfWallGuard(pose, { v: -cruiseMmS * 0.65, omega: (pose.y < 1000 ? 1 : -1) * 3.0 }, geom, cfg);
+              this.planLine = null;
+              this.targetPieceInfo = null;
+              this.lastCmd = rec;
+              return rec;
+            }
+            this.stuckAnchor = { x: pose.x, y: pose.y };
+            this.stuckTimer = 0.0;
+          }
+        }
+
+        const nearEnemyGoal = this.team === "A" ? pose.x > 1800 : pose.x < 1200;
+        if (this.lockWps) {
+          this.lockTimer += dt;
+          this.wpTimer += dt;
+          const wp = this.lockWps[this.lockStep];
+          const dWp = wp ? Math.hypot(wp.x - pose.x, wp.y - pose.y) : 0;
+          if (dWp < this.wpBestDist - 25.0) {
+            this.wpBestDist = dWp;
+            this.wpNoProg = 0.0;
+          } else {
+            this.wpNoProg += dt;
+          }
+          const isCornerEntry = this.lockStep === 0 || this.lockStep === 2;
+          const reached = wp && (
+            isCornerEntry
+              ? (Math.abs(pose.x - wp.x) < 42 && Math.abs(pose.y - wp.y) < 110)
+              : (this.lockStep <= 3 ? Math.abs(pose.y - wp.y) < 105 : dWp < 150)
+          );
+          if (reached || (nearEnemyGoal && (this.wpNoProg > 1.55 || this.wpTimer > 3.5))) {
+            this.lockStep++;
+            this.wpTimer = 0.0;
+            this.wpBestDist = Infinity;
+            this.wpNoProg = 0.0;
+          }
+          if (this.lockStep >= this.lockWps.length || this.lockTimer > 10.5) {
+            this.lockWps = null;
+            this.lastLockSweep = simTime;
+            this.enemyGoalVisits = 0;
+            this.enemyEnteredGoal = false;
+            this.state = "IRON_DEFEND";
+          } else {
+            const cur = this.lockWps[this.lockStep];
+            const dCur = Math.hypot(cur.x - pose.x, cur.y - pose.y);
+            const stepMaxSpd = (this.lockStep === 0 || this.lockStep === 2) && dCur < 220
+              ? Math.min(cruiseMmS, Math.max(290.0, dCur * 3.0))
+              : cruiseMmS;
+            const cmd = this._capAntiFoul(
+              this._steerFree(pose, cur.x, cur.y, stepMaxSpd, kp, cfg, enemy, !nearEnemyGoal && hasEnemy, nearEnemyGoal, null, [], geom, true),
+              pose, enemy, hasEnemy
+            );
+            this.planLine = [{ x: pose.x, y: pose.y }, ...this.lockWps.slice(this.lockStep)];
+            this.targetPieceInfo = null;
+            this.lastCmd = cmd;
+            return cmd;
+          }
+        }
+
+        const needSweep =
+          timeLeft <= 22.0 ||
+          ((this.enemyEnteredGoal || this.enemyScoredVis >= 1 || this.enemyGoalVisits >= 1) && simTime - this.lastLockSweep >= 1.4) ||
+          simTime - this.lastLockSweep >= 5.5;
+
+        if (needSweep) {
+          this.lockWps = this._buildRectSweepWps(pose, enemy, hasEnemy, timeLeft > 22.0, timeLeft);
+          this.lockStep = 0;
+          this.lockTimer = 0.0;
+          this.wpTimer = 0.0;
+          this.wpBestDist = Infinity;
+          this.wpNoProg = 0.0;
+          this.state = "SURGICAL_RAID";
+          const cur = this.lockWps[0];
+          const dCur = Math.hypot(cur.x - pose.x, cur.y - pose.y);
+          const stepMaxSpd = dCur < 220 ? Math.min(cruiseMmS, Math.max(290.0, dCur * 3.0)) : cruiseMmS;
+          const cmd = this._capAntiFoul(
+            this._steerFree(pose, cur.x, cur.y, stepMaxSpd, kp, cfg, enemy, !nearEnemyGoal && hasEnemy, nearEnemyGoal, null, [], geom, true),
+            pose, enemy, hasEnemy
+          );
+          this.planLine = [{ x: pose.x, y: pose.y }, ...this.lockWps];
           this.targetPieceInfo = null;
           this.lastCmd = cmd;
           return cmd;
         }
-      }
-      if (simTime - this.lastSnipeSweep >= this.T.snipeSweepCd) {
-        const sweepX = this.team === "A" ? 2760 : 240;
-        const exitX = this.team === "A" ? 2330 : 670;
-        const topFirst = pose.y >= 1000;
-        this.snipeWps = topFirst
-          ? [
-              { x: sweepX, y: 1365 },
-              { x: sweepX, y: 560 },
-              { x: exitX, y: 560 },
-            ]
-          : [
-              { x: sweepX, y: 635 },
-              { x: sweepX, y: 1440 },
-              { x: exitX, y: 1440 },
-            ];
-        this.snipeStep = 0;
-        this.snipeTimer = 0.0;
-        this.state = "SURGICAL_RAID";
-        this.stateTimer = 0;
-        const cur = this.snipeWps[0];
-        let cmd = this._steerFree(pose, cur.x, cur.y, cruiseMmS, kp, cfg, enemy, false, true, null, [], geom, true);
+
+        this.state = "IRON_DEFEND";
+        const gx = this.team === "A" ? 2400 : 600;
+        const gy = hasEnemy ? clamp(enemy.y, 680, 1320) : 1000;
+        const dE = hasEnemy ? Math.hypot(pose.x - enemy.x, pose.y - enemy.y) : 9999;
+        let cmd = Math.hypot(pose.x - gx, pose.y - gy) < 70 && hasEnemy
+          ? this._applyCbfWallGuard(pose, { v: 0.0, omega: clamp(wrapAngle(Math.atan2(enemy.y - pose.y, enemy.x - pose.x) - pose.theta) * 5.0, -cfg.max_omega_rad_s, cfg.max_omega_rad_s) }, geom, cfg)
+          : this._steerFree(pose, gx, gy, dE < 360 ? Math.min(cruiseMmS, 320.0) : cruiseMmS, kp, cfg, enemy, hasEnemy && dE < 300, false, null, [], geom, true);
         cmd = this._capAntiFoul(cmd, pose, enemy, hasEnemy);
-        this.planLine = [{ x: pose.x, y: pose.y }, ...this.snipeWps];
-        this.targetPieceInfo = null;
-        this.lastCmd = cmd;
-        return cmd;
-      }
-      return null;
-    }
-
-    // ---- optional: sit on the opponent's raid path so its anti-foul cap holds it at
-    //      380 mm/s, which delays the sweep past the final whistle ----
-    if (this.T.blockStart > 1.0 && timeLeft <= this.T.blockStart && hasEnemy && timeLeft > this.T.depositAt) {
-      const goalCx = this.team === "A" ? 200 : 2800;
-      const dx = goalCx - enemy.x;
-      const dy = 1000 - enemy.y;
-      const d = Math.hypot(dx, dy) || 1.0;
-      const bx = clamp(enemy.x + (dx / d) * this.T.blockLead, 160, 2840);
-      const by = clamp(enemy.y + (dy / d) * this.T.blockLead, 160, 1840);
-      if (d < 1400) {
-        let cmd = this._steerFree(pose, bx, by, cruiseMmS, kp, cfg, enemy, false, false, null, [], geom, true);
-        this.planLine = [{ x: pose.x, y: pose.y }, { x: bx, y: by }];
+        this.planLine = [{ x: pose.x, y: pose.y }, { x: gx, y: gy }];
         this.targetPieceInfo = null;
         this.lastCmd = cmd;
         return cmd;
       }
     }
 
-    // ---- phase 2: stage, then deposit ----
-    this._stageActive = timeLeft > this.T.depositAt;
-    if (this.ownScoredScore > 0) this.snipeBanked = true;
-    this._updateLongMem(simTime);
-
-    // The camera only sees ~440mm ahead, so after a long suppression sweep V4 may have no
-    // live track at all. Fall back to the long-term memory to fetch the staging piece.
-    let anyOwn = false;
-    for (const tr of this.tracks.values()) {
-      if (tr.pOwn >= 0.56 && !isInGoalBox(tr, this.team, 35.0) && !this.blacklist.has(tr.id)) {
-        anyOwn = true;
-        break;
-      }
-    }
-    if (!anyOwn && this.pushedPieceId === null) {
-      const mem = this._bestRememberedPiece(pose, simTime);
-      if (mem && Math.hypot(mem.x - pose.x, mem.y - pose.y) > 160) {
-        let cmd = this._steerFree(pose, mem.x, mem.y, cruiseMmS, kp, cfg, enemy, hasEnemy, false, null, [], geom, true);
-        cmd = this._capAntiFoul(cmd, pose, enemy, hasEnemy);
-        this.planLine = [{ x: pose.x, y: pose.y }, { x: mem.x, y: mem.y }];
-        this.targetPieceInfo = null;
-        this.lastCmd = cmd;
-        return cmd;
-      }
-    }
-
-    const cmd = this._coreComputeCommand(dt, simTime, perception, cfg, matchDurationS);
-
-    if (this._stageActive && this.pushedPieceId !== null) {
-      const pp = this.tracks.get(this.pushedPieceId);
-      if (pp) {
-        const mouthX = this.team === "A" ? 400.0 : 2600.0;
-        const dir = this.team === "A" ? 1.0 : -1.0;
-        const stageX = mouthX + dir * this.T.stageDist;
-        const dStage = Math.hypot(pp.x - stageX, pp.y - clamp(pp.y, 790, 1210));
-        if (dStage < 75.0) {
-          // hold the piece just outside the mouth until the opponent's last sweep passes
-          const hold = { v: 0.0, omega: 0.0 };
-          this.lastCmd = hold;
-          return hold;
+    // Branch 3: Regulation High-Accuracy First-Deposit / Re-Banking
+    const prevPushedId = this.pushedPieceId;
+    const prevState = this.state;
+    this._activeTune = {
+      ...TitanNavAIController.TUNE,
+      genBonus: 2.2,
+      turnSlowGain: 0.45,
+      slotHighX: 150.0,
+      slotNormX: 235.0,
+      retreatTime: 1.10,
+      leadDenialT: 10.5,
+      raidCooldown: 999.0,
+    };
+    try {
+      const cmd = this._coreComputeCommand(dt, simTime, perception, cfg, matchDurationS);
+      if ((prevState === "LOCKED_PUSH" || prevState === "GOAL_DEPOSIT") && this.state === "SAFE_RETREAT" && prevPushedId !== null) {
+        const pp = this.tracks.get(prevPushedId);
+        const idealMode = Boolean(cfg.ideal_perception);
+        if (pp && isInGoalBox(pp, this.team, 42.0) && (idealMode || (pp.pOwn >= 0.64 && (pp.obsCount >= 2 || pp.pOwn >= 0.78)))) {
+          this.knownOwnScored.set(pp.id, { x: pp.x, y: pp.y, score: Math.max(1, pp.expScore) });
+          this.scoredSlots.push({ x: pp.x, y: pp.y });
+          this.ownScoredScore = Array.from(this.knownOwnScored.values()).reduce((a, b) => a + b.score, 0);
         }
       }
-    }
-    return cmd;
-  }
-
-  computeCommand(dt, simTime, perception, cfg, matchDurationS = ARENA_DEFAULTS.matchDurationS) {
-    const isOvertime = simTime >= matchDurationS + 0.02;
-    if (!isOvertime && this.T.snipeStart > 1.0) {
-      const snipe = this._endgameCommand(dt, simTime, perception.pose, perception, cfg, matchDurationS);
-      if (snipe) {
-        this.lastCmd = snipe;
-        return snipe;
+      if (this.state === "BAYES_SWEEP" && simTime > 16.0) {
+        const mem = this._bestRememberedHome(pose, simTime);
+        if (mem) {
+          const c2 = this._capAntiFoul(
+            this._steerFree(pose, mem.x, mem.y, cruiseMmS, kp, cfg, enemy, hasEnemy, false, null, [], geom, true),
+            pose, enemy, hasEnemy
+          );
+          this.planLine = [{ x: pose.x, y: pose.y }, { x: mem.x, y: mem.y }];
+          this.targetPieceInfo = null;
+          this.lastCmd = c2;
+          return c2;
+        }
       }
+      return cmd;
+    } finally {
+      this._activeTune = null;
     }
-    const useSuppress = this.T.suppress >= 0.5;
-    // While the pile is empty, the general (10 points) is worth far more than any other
-    // piece, so it is pulled in first and becomes the single untouchable deposit.
-    this.T.genBonus = this.ownScoredScore <= 0 ? this.T.genFirst : 1.25;
-    if (useSuppress) {
-      const pose = perception.pose;
-      // our pile was wiped -> fall back to depositing (and accept that raids resume)
-      if (this.suppressActive && this.ownScoredScore <= 0) this.suppressActive = false;
-      if (!this.suppressActive && this.ownScoredScore >= this.T.suppressMinScore) {
-        this.suppressActive = true;
-        this.lastSuppressSweep = simTime - this.T.suppressCooldown * 0.5;
-      }
-      if (this.suppressActive) {
-        const cmd = this._suppressCommand(dt, simTime, pose, perception, cfg, matchDurationS);
-        this.lastCmd = cmd;
-        return cmd;
-      }
-    }
-    // Group push takes over as soon as two or more own pieces are inside the mouth and the
-    // car is already carrying them toward its own goal.
-    const sign = this.team === "A" ? -1.0 : 1.0;
-    const facingGoal = Math.cos(perception.pose.theta) * sign > 0.25;
-    if (facingGoal && (this.state === "LOCKED_PUSH" || this.state === "GOAL_DEPOSIT")) {
-      const g = this._groupPushCommand(dt, simTime, perception.pose, cfg);
-      if (g) {
-        this.lastCmd = { v: g.v, omega: g.omega };
-        return this.lastCmd;
-      }
-    }
-    return this._coreComputeCommand(dt, simTime, perception, cfg, matchDurationS);
   }
 
   /* ================================================================== */
